@@ -70,16 +70,32 @@ const COMMIT = String(process.env.RENDER_GIT_COMMIT || 'desconhecido').slice(0, 
 const COMANDOS = [
   '/start', '/ajuda', '/estoque', '/zerados', '/baixo', '/relatorio',
   '/semana', '/reposicao', '/comissao', '/despesas', '/dinheiro', '/geral',
-  '/anular', '/desanular', '/adicionar', '/refazerfechamento', '/versao',
-  '/chatid', '/setgrupopedidos', '/fornecedor', '/apelido', '/pedido',
+      '/versao',
+  '/chatid', '/setgrupopedidos',  '/apelido',
   '/atacado', '/desatacado', '/caixa', '/correção',
   '/setgrupofaturamento', '/faturamento', '/lembrete-teste',
-  '/setgrupotraducao', '/traduzir',
-  '/setgrupoatualizacoes', '/nova', '/lista', '/feito', '/feitas', '/reabrir',
-  '/apagar', '/instrucoes', '/fechamento', '/consignado', '/troca', '/sou', '/meuid', '/idgrupo',
-  '/poddomes', '/poddomes_desfazer', '/stories', '/levar', '/tirar', '/setgrupoestoque2', '/contagem', '/atualizar', '/comandos',
+  '/setgrupotraducao',
+  '/setgrupoatualizacoes',
+    '/fechamento', '/consignado', '/troca', '/sou', '/meuid', '/idgrupo',
+  '/poddomes', '/poddomes_desfazer',  '/levar', '/tirar', '/setgrupoestoque2',   '/comandos',
   '/ativar', '/meia', '/setgrupoestoque',
 ];
+
+// LIMPEZA de 05/12/2026: comandos tirados de vez a pedido do dono. A versão de
+// antes está no GitHub (tag antes-limpeza-20261205). O bot responde que foi
+// desligado, em vez de ficar mudo. O código antigo deles segue no arquivo, sem
+// rota: a tela "Pedido ao fornecedor" do sistema ainda usa a fila do fornecedor.
+const COMANDOS_DESLIGADOS = new Set([
+  '/nova', '/lista', '/feito', '/feitas', '/reabrir', '/apagar', '/instrucoes',
+  '/stories', '/anular', '/desanular', '/adicionar',
+  '/pedido', '/fornecedor', '/traduzir', '/atualizar', '/contagem', '/refazerfechamento',
+]);
+const RE_DESCONTO_DESLIGADO = /^\+\s*(\d+(?:[.,]\d{1,2})?\s+)?DESCONTO\b/i;
+function comandoDesligado(cmd, text) {
+  if (COMANDOS_DESLIGADOS.has(cmd)) return cmd;
+  return RE_DESCONTO_DESLIGADO.test(String(text || '')) ? '+DESCONTO' : null;
+}
+const textoDesligado = (c) => `🚫 \`${c}\` foi desligado. Mande /comandos para ver o que vale neste grupo.`;
 
 // Estoque agora vive no Supabase. Toda leitura/escrita passa por RPCs:
 //   bot_ler_estoque       -> leitura (comandos /estoque, /zerados, etc.)
@@ -514,6 +530,7 @@ async function palavrasDespesa() {
 // config, lista de fornecedor pendente, última marcação de atacado) vaza de um
 // caso pro outro e faz teste passar — ou falhar — pelo motivo errado.
 function _resetEstadoTeste() {
+  perguntasLevar.clear();
   _estadoEstoque = null; _estadoEstoqueEm = 0; perguntasEstoque.clear(); gruposRecusados.clear();
   cacheConfig.clear();
   fornecedorPendente.clear();
@@ -1070,7 +1087,79 @@ async function handleRelatorio(chatId) {
 
 // Reposição: quanto ENTROU por modelo nos últimos 30 min (RPC bot_resumo_reposicao).
 // Só leitura. O retorno já vem ordenado por total desc.
+// Estoque dividido: as entradas dos últimos 30 min, separadas por estoque.
+async function handleReposicaoDividida(chatId) {
+  const dados = await callRpc('bot_resumo_reposicao_estoques', { p_token: BOT_SYNC_TOKEN, p_minutos: 30 });
+  const itens = Array.isArray(dados) ? dados : [];
+  if (!itens.length) { await sendTelegram(chatId, 'Nenhuma reposição nos últimos 30 minutos.'); return; }
+  const porEstoque = new Map();
+  for (const it of itens) {
+    const k = String(it.estoque || '?');
+    if (!porEstoque.has(k)) porEstoque.set(k, []);
+    porEstoque.get(k).push(it);
+  }
+  const linhas = ['📦 *REPOSIÇÃO (últimos 30 min)*'];
+  let totalGeral = 0;
+  for (const [nome, lista] of porEstoque) {
+    const sub = lista.reduce((a, it) => a + (Number(it.total) || 0), 0);
+    totalGeral += sub;
+    linhas.push('', `*${nome === '?' ? 'Sem estoque definido' : `Estoque do ${escapeMd(nome)}`}: +${sub}*`);
+    for (const it of lista) linhas.push(`- ${escapeMd(String(it.modelo || '').replace(/\s*\(.*?\)\s*$/, ''))}: +${it.total}`);
+  }
+  linhas.push('', `*Total geral: +${totalGeral} unidades*`);
+  for (const p of splitMessage(linhas.join('\n'))) await sendTelegram(chatId, p);
+}
+
+// Estoque dividido, grupo de reposição: os dois estoques lado a lado e o total.
+async function handleEstoqueDividido(chatId, text, est) {
+  const detalhado = /(^|\s)(detalhad\S*|detalhe\S*)/i.test((text || '').trim().split(/\s+/).slice(1).join(' '));
+  const nomes = est.estoques.map(e => e.nome);
+  const listas = await Promise.all(nomes.map(n => readEstoque(n)));
+  const mapa = new Map(); // modelo -> { marca, sabores: Map(sabor -> [qtd por estoque]) }
+  listas.forEach((produtos, i) => {
+    for (const p of produtos) {
+      const modelo = p.modelo || '(sem modelo)';
+      if (!mapa.has(modelo)) mapa.set(modelo, { marca: p.marca || '', sabores: new Map() });
+      const m = mapa.get(modelo);
+      if (!m.marca && p.marca) m.marca = p.marca;
+      if (!m.sabores.has(p.sabor)) m.sabores.set(p.sabor, nomes.map(() => 0));
+      m.sabores.get(p.sabor)[i] += p.qtd;
+    }
+  });
+  const palavras = await palavrasNaoPods();
+  const grupos = [...mapa.entries()].map(([modelo, m]) => {
+    const por = nomes.map((_, i) => [...m.sabores.values()].reduce((a, q) => a + q[i], 0));
+    return { modelo, marca: m.marca, sabores: m.sabores, por, total: por.reduce((a, b) => a + b, 0) };
+  }).filter(g => g.total > 0).sort((a, b) => b.total - a.total || a.modelo.localeCompare(b.modelo, 'pt-BR'));
+  if (!grupos.length) { await sendTelegram(chatId, '📦 Estoque vazio.'); return; }
+  const pods = grupos.filter(g => !ehAcompanhamento(g.modelo, palavras, g.marca));
+  const acomp = grupos.filter(g => ehAcompanhamento(g.modelo, palavras, g.marca));
+  const soma = (lista) => nomes.map((_, i) => lista.reduce((a, g) => a + g.por[i], 0));
+  const lado = (por) => nomes.map((n, i) => `${escapeMd(n)} ${por[i]}`).join(' · ');
+  const totais = soma(pods);
+  const totalPods = totais.reduce((a, b) => a + b, 0);
+  const blocos = [`📦 *Estoque ${detalhado ? 'detalhado ' : ''}por vendedor*\n${lado(totais)} · total *${totalPods}* pods`];
+  const blocoGrupo = (g) => {
+    const l = [`*${escapeMd(g.modelo)}*: ${lado(g.por)} · total ${g.total}`];
+    if (detalhado) {
+      for (const [sabor, q] of [...g.sabores.entries()].sort((a, b) => a[0].localeCompare(b[0], 'pt-BR'))) {
+        if (q.reduce((a, b) => a + b, 0) > 0) l.push(`   • ${escapeMd(sabor)}: ${q.join(' · ')}`);
+      }
+    }
+    return l.join('\n');
+  };
+  if (detalhado) blocos.push(`_Em cada sabor: ${nomes.map(escapeMd).join(' · ')}_`);
+  blocos.push(...pods.map(blocoGrupo));
+  if (acomp.length) {
+    const ta = soma(acomp);
+    blocos.push(`🍬 *Acompanhamentos*: ${lado(ta)} · total ${ta.reduce((a, b) => a + b, 0)}`);
+    if (detalhado) blocos.push(...acomp.map(blocoGrupo));
+  }
+  for (const parte of dividirBlocos(blocos)) await sendTelegram(chatId, parte);
+}
+
 async function handleReposicao(chatId) {
+  if ((await estadoEstoque()).dividido) return handleReposicaoDividida(chatId);
   const dados = await callRpc('bot_resumo_reposicao', { p_token: BOT_SYNC_TOKEN, p_minutos: 30 });
   const itens = Array.isArray(dados) ? dados : [];
   if (!itens.length) {
@@ -2137,7 +2226,9 @@ async function handleDesatacado(chatId, from) {
   if (desfeitas.length) ultimaMarcacao.delete(String(chatId));
   const linhas = [];
   if (desfeitas.length) {
-    linhas.push(`↩️ Marca de atacado removida: *${escapeMd(m.texto)}*. Voltou a valer como varejo.`);
+    linhas.push(`↩️ Atacado desfeito: *${escapeMd(m.texto)}*.`,
+      '✅ A venda *continua valendo*, não foi cancelada: só passou de atacado para varejo.',
+      '_Para cancelar a venda, use /correção._');
   }
   for (const f of falhas) linhas.push(`⚠️ Não consegui desfazer: ${f}.`);
   await sendTelegram(chatId, linhas.join('\n'));
@@ -5349,7 +5440,39 @@ async function vendasDoDiaBanco(dia) {
   }
 }
 
+// Estoque dividido: cada grupo recebe as vendas e a comissão do SEU vendedor,
+// e o total do time no fim. false = não deu (cai no resumo único de sempre).
+async function enviarResumoVendasDividido(dia) {
+  const est = await estadoEstoque();
+  if (!est.dividido || !est.estoques.some(e => e.chat_id)) return false;
+  let d;
+  try { d = await callRpc('bot_vendas_dia_estoques', { p_token: BOT_SYNC_TOKEN, p_dia: dia }); }
+  catch (err) { console.error('bot_vendas_dia_estoques:', err.message); return false; }
+  if (!d || d.ok === false || !Array.isArray(d.estoques)) return false;
+  const data = dia.split('-').reverse().join('/');
+  const com = await dadosComissao(dia, { sistema: true });
+  const blocoTime = await textoComissaoRelatorio(dia);
+  const totalTime = d.estoques.reduce((a, e) => a + (Number(e.total) || 0), 0);
+  for (const e of d.estoques) {
+    if (!e.chat_id) continue;
+    const linhas = [`📊 *RESUMO DE VENDAS – ${escapeMd(String(e.nome))}*`, data, ''];
+    if (!(e.modelos || []).length) {
+      linhas.push('Nenhuma venda registrada neste grupo hoje.');
+    } else {
+      linhas.push('Saídas do dia:');
+      for (const m of e.modelos) linhas.push(`📦 ${escapeMd(m.modelo)} — ${m.qtd} un`);
+      linhas.push('', `Total do ${escapeMd(String(e.nome))}: *${e.total}* unidades`);
+    }
+    const v = com && (com.vendedores || []).find(x => String(x.nome || '').trim().toLowerCase() === String(e.nome).trim().toLowerCase());
+    if (v) linhas.push('', `💰 *Comissão do ${escapeMd(String(e.nome))}* no período: ${v.unidades_mes ?? 0} pods · *R$ ${fmtBR(v.comissao)}*`);
+    linhas.push('', '👥 *TIME*', `Saíram hoje, somando os dois: *${totalTime}* unidades`, blocoTime);
+    for (const p of splitMessage(linhas.join('\n'))) await sendTelegram(e.chat_id, p);
+  }
+  return true;
+}
+
 async function enviarResumoVendas(dia = ontemISO()) {
+  if (await enviarResumoVendasDividido(dia)) return;
   const data = dia.split('-').reverse().join('/');
   // O banco é a fonte (sobrevive a reinício e já tira o que foi desfeito pelo
   // /correção). Sem a RPC, cai no contador da memória, como era antes.
@@ -5412,10 +5535,7 @@ cron.schedule(CRON_LEMBRETE_CHIPS, async () => {
   catch (err) { console.error('Erro no lembrete dos chips:', err); }
 }, { timezone: 'America/Sao_Paulo' });
 
-cron.schedule(CRON_LEMBRETE_TAREFAS, async () => {
-  try { await enviarLembreteTarefas(); }
-  catch (err) { console.error('Erro no lembrete das atualizações:', err); }
-}, { timezone: 'America/Sao_Paulo' });
+// Lembrete de tarefas de hora em hora: desligado na limpeza de 05/12/2026.
 
 cron.schedule(CRON_RELATORIO_SEMANAL, async () => {
   try { await enviarRelatorioSemanal(); }
@@ -5487,9 +5607,7 @@ const AJUDA_ESTOQUE2 = [
   '📦 *Estoque 2 — comandos* (mexem só no Estoque 2; nada aqui é venda nem comissão)',
   '➕ Entrada: `+5 Ignite V400 Ice Menthol` (ou `Ignite V400 Ice Menthol 5`)',
   '➖ Descontar: `-2 Ignite V400 Ice Menthol` (ou `/tirar 2 Ignite V400 Ice Menthol`)',
-  '✏️ Atualizar o saldo: `/atualizar Ignite V400 Ice Menthol 10`',
-  '🚚 Levar pra loja: `/levar Ignite V400 Ice Menthol 3` — ou várias linhas no formato da contagem',
-  '🧮 Contagem (substitui o saldo): `/contagem` + `Ignite 40K:` / `1 Blueberry` / `2 Grape + Menthol` (`ESGOTADO` zera o modelo)',
+  '🚚 Levar pra loja: `/levar Ignite V400 Ice Menthol 3 pro Gabriel` — ou o nome numa linha e os itens embaixo',
   '📋 Ver: `/estoque` · `/zerados` · `/baixo` · `/reposicao` (entradas dos últimos 30 min)',
   '🛠️ Corrigir: `/correção` lista os lançamentos de hoje; `/correção 3` desfaz o 3',
 ].join('\n');
@@ -5570,8 +5688,61 @@ async function avisarReposicaoLevado(chatOrigem, levados, por) {
   for (const p of splitMessage(linhas.join('\n'))) await sendTelegram(REPOSICAO_CHAT_ID, p);
 }
 
-async function handleLevar(chatId, text, from) {
+// /levar com o estoque dividido: para qual dos dois vai? Vale o nome escrito
+// ("/levar ... pro Gabriel", ou "Gabriel" numa linha); sem nome, o bot pergunta.
+const perguntasLevar = new Map();
+function separarEstoqueDoLevar(text, est) {
+  const linhas = String(text || '').split('\n');
+  const args = linhas[0].replace(/^\/levar(@\S+)?\s*/i, '');
+  if (args && ehLinhaDeEstoque(args, est)) {
+    return { texto: ['/levar', ...linhas.slice(1)].join('\n'), nome: estoqueDoTexto(args, est) };
+  }
+  const fim = linhas[0].match(/^(.*\S)\s+(?:pro|pra|para|p\/)\s+(?:o\s+|a\s+)?(?:estoque\s+(?:d[oa]\s+)?)?([A-Za-zÀ-ÿ]+)\s*$/i);
+  if (fim && estoqueDoTexto(fim[2], est)) {
+    return { texto: [fim[1], ...linhas.slice(1)].join('\n'), nome: estoqueDoTexto(fim[2], est) };
+  }
+  const k = linhas.findIndex((l, n) => n > 0 && ehLinhaDeEstoque(l.replace(/^(?:pro|pra|para)\s+(?:o\s+|a\s+)?/i, ''), est));
+  if (k > 0) {
+    const nome = estoqueDoTexto(linhas[k].replace(/^(?:pro|pra|para)\s+(?:o\s+|a\s+)?/i, ''), est);
+    return { texto: linhas.filter((_, n) => n !== k).join('\n'), nome };
+  }
+  return { texto: text, nome: null };
+}
+// Resposta à pergunta "para o estoque de quem vai?". true = a mensagem era a resposta.
+async function responderPerguntaLevar(chatId, fromId, text, cmd, msg) {
+  const k = `${chatId}:${fromId}`;
+  const pend = perguntasLevar.get(k);
+  if (!pend) return false;
+  if (pend.expira < Date.now()) { perguntasLevar.delete(k); return false; }
+  if (!text || cmd.startsWith('/') || /^[-+]/.test(text) || /\d/.test(text) || text.split(/\s+/).length > 6 || arquivoComprovante(msg)) return false;
+  const est = await estadoEstoque();
+  const nome = estoqueDoTexto(text, est);
+  perguntasLevar.delete(k);
+  if (!nome) {
+    if (pend.tentativas >= 1) { await sendTelegram(chatId, '⚠️ Não entendi para qual estoque. *Nada foi levado.* Mande o /levar de novo com o nome.'); return true; }
+    perguntasLevar.set(k, { ...pend, tentativas: pend.tentativas + 1 });
+    await sendTelegram(chatId, `🤔 Não entendi. Responda só o nome: ${est.estoques.map(e => e.nome).join(' ou ')}.`);
+    return true;
+  }
+  await handleLevar(chatId, pend.text, pend.from, { estoque: nome });
+  return true;
+}
+
+async function handleLevar(chatId, text, from, opts = {}) {
+  const estL = await estadoEstoque();
+  let destino = opts.estoque || null;
+  if (estL.dividido && !destino) {
+    const sep = separarEstoqueDoLevar(text, estL);
+    text = sep.texto;
+    destino = sep.nome;
+  }
   const { itens, naoReconhecidos } = await itensDoLevar(text);
+  if (estL.dividido && !destino && itens.length) {
+    perguntasLevar.set(`${chatId}:${from && from.id}`, { text, from, tentativas: 0, expira: Date.now() + PERGUNTA_ESTOQUE_MS });
+    await sendTelegram(chatId, `📦 Para o estoque de quem vai? Responda só o nome: ${estL.estoques.map(e => e.nome).join(' ou ')}.`);
+    return;
+  }
+  if (destino) { const ctxL = contextoErro.getStore(); if (ctxL) ctxL.estoque = destino; }
   if (!itens.length && !naoReconhecidos.length) {
     await sendTelegram(chatId, 'Uso: `/levar Ignite V400 Ice Menthol 3` — ou `/levar` e embaixo `Ignite 40K:` / `2 Blueberry`. Tira do Estoque 2 e põe na loja.');
     return;
@@ -5596,6 +5767,7 @@ async function handleLevar(chatId, text, from) {
     }
     if (erros.length) linhas.push(...(ok.length ? [''] : []), '❌ *Não passou:*', ...erros.map(e => `• ${e}`));
   }
+  if (destino && ok.length) linhas.push(`📦 Entrou no estoque do *${escapeMd(destino)}*.`);
   for (const p of splitMessage(linhas.join('\n'))) await sendTelegram(chatId, p);
   await avisarReposicaoLevado(chatId, ok, nomeAutor(from));
 }
@@ -5671,6 +5843,7 @@ async function handleAtualizarEstoque2(chatId, text, from) {
 // Mensagem do grupo do Estoque 2. Mesma escrita do grupo principal, mas só
 // mexe no Estoque 2: nada aqui é venda, comissão ou faturamento.
 async function handleGrupoEstoque2(chatId, text, cmd, msg) {
+  if (await responderPerguntaLevar(chatId, msg.from && msg.from.id, text, cmd, msg)) return;
   if (cmd === '/levar') { await handleLevar(chatId, text, msg.from); return; }
   if (cmd === '/tirar') {
     const itens = parseLevar(text.replace(/^\/tirar(@\S+)?/i, '/levar'));
@@ -6130,6 +6303,12 @@ async function processarWebhook(req) {
       return;
     }
 
+    const desligado = comandoDesligado(cmd, text);
+    if (desligado) {
+      if (body.message) { registrarUso(desligado, chatKey); await sendTelegram(chatId, textoDesligado(desligado)); }
+      return;
+    }
+
     // BOOTSTRAP: estes dois valem em QUALQUER chat, porque são o que permite
     // configurar um grupo que o bot ainda não atende. Seguros por serem só do
     // dono — chat aleatório não faz o bot falar sem ele.
@@ -6240,6 +6419,8 @@ async function processarWebhook(req) {
       return;
     }
 
+    if (body.message && await responderPerguntaLevar(chatId, fromId, text, cmd, msg)) return;
+
     // Resposta à pergunta "De qual estoque é?": mensagem curta, sem número,
     // de quem foi perguntado. O banco entende o nome do jeito que vier.
     const pendEst = perguntaEstoquePendente(chatKey, fromId);
@@ -6313,7 +6494,7 @@ async function processarWebhook(req) {
     // começa com "-" e cairia na baixa de estoque. Mensagem sem item nenhum
     // segue o fluxo normal (conversa fica quieta, comando funciona).
     if (isTraducao && !cmd.startsWith('/') && parseListaTraducao(text).length) {
-      await handleTraduzir(chatId, text);
+      await sendTelegram(chatId, '🚫 A tradução de lista foi desligada. O pedido ao fornecedor agora é só na tela do sistema.');
       return;
     }
 
@@ -6447,6 +6628,10 @@ async function processarWebhook(req) {
     const argsCmd = text.replace(/^\/\S+\s*/, '');
     const estoqueConsulta = estE.dividido && !/\btotal\b/i.test(argsCmd)
       ? (estoqueDoTexto(argsCmd, estE) || grupoVend || null) : null;
+    if (cmd === '/estoque' && estE.dividido && isReposicao && !estoqueConsulta && !/\btotal\b/i.test(argsCmd)) {
+      await handleEstoqueDividido(chatId, text, estE);
+      return;
+    }
     if (cmd === '/estoque') { await handleEstoque(chatId, text, estoqueConsulta); return; }
     if (cmd === '/zerados') { await handleZerados(chatId, estoqueConsulta); return; }
     if (cmd === '/baixo') { await handleBaixo(chatId, estoqueConsulta); return; }
@@ -6648,6 +6833,8 @@ if (require.main === module) {
 
 module.exports = {
   estoqueDoTexto,
+  separarEstoqueDoLevar,
+  comandoDesligado,
   ehLinhaDeEstoque,
   textoAtivado,
   semToken,
