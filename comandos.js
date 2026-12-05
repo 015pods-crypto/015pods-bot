@@ -15,6 +15,7 @@ const GRUPOS = [
         { nome: '/desatacado', desc: 'a última venda volta de atacado para varejo (não cancela a venda)', ex: '/desatacado', chaves: ['/desatacado'] },
         { nome: '/meia', desc: 'meia comissão: os dois trabalharam na última venda', ex: '/meia', chaves: ['/meia'] },
         { nome: '/ativar', desc: 'ao assumir o turno: os sites passam a mostrar o seu estoque', ex: '/ativar', chaves: ['/ativar'] },
+        { nome: '/ativar Nome', desc: 'ativa o estoque do colega (ex.: ao fechar a loja, deixa o de quem abre)', ex: '/ativar Rodrigo', chaves: ['/ativar'] },
         { nome: '/poddomes', desc: 'seu pod grátis do mês (sem comissão)', ex: '/poddomes Ignite V55 Grape Ice', chaves: ['/poddomes'] },
       ]],
       ['💳 Pagamento', [

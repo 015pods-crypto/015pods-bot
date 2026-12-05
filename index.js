@@ -407,7 +407,7 @@ function textoGrupoLigado(nome, dividido) {
       ? `Baixa e comprovante mandados aqui saem do estoque do ${n} e contam para ele, seja quem for que mandar.`
       : `Ele começa a valer na virada do estoque. Até lá, baixa e comprovante continuam no grupo antigo.`,
     '',
-    'Ao assumir o turno, mande `/ativar` para os sites mostrarem o seu estoque.',
+    'Ao assumir o turno, mande `/ativar` para os sites mostrarem o seu estoque. Quem sai pode deixar pronto o do colega: `/ativar Rodrigo`.',
   ].join('\n');
 }
 
@@ -450,10 +450,11 @@ function textoPerguntaEstoque(est, repetida) {
     : `📦 De qual estoque é? Responda aqui: ${opcoes}.\n_Nada foi lançado ainda._`;
 }
 
-// /ativar — o vendedor ativa o estoque dele ao assumir o turno; sócio ativa
-// qualquer um (`/ativar Gabriel`). Os sites passam a mostrar esse estoque.
+// /ativar — o vendedor ativa o estoque dele ao assumir o turno; com o nome
+// (`/ativar Gabriel`) vendedor ou sócio ativa o de qualquer um dos dois. Os sites passam a mostrar esse estoque.
 function textoAtivado(d) {
-  const linhas = [`✅ Estoque ativo agora: *${escapeMd(String(d.ativo))}*`];
+  const quem = d.por ? ` (ativado pelo ${escapeMd(String(d.por))}${d.hora ? ` às ${escapeMd(String(d.hora))}` : ''})` : '';
+  const linhas = [`✅ Estoque ativo agora: *${escapeMd(String(d.ativo))}*${quem}`];
   if (!d.dividido) linhas.push('_A divisão do estoque ainda não está ligada: os sites e as baixas seguem como hoje._');
   const pend = Array.isArray(d.pendentes) ? d.pendentes : [];
   if (pend.length && d.anterior) {

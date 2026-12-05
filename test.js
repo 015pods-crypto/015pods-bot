@@ -4755,6 +4755,22 @@ teste('/atacado pega a última baixa DESTE grupo, com todas as linhas, e avisa s
   assert.ok(/Marquei como atacado/.test(r.text) && /metade do valor de atacado para cada um/.test(r.text), r.text);
 });
 
+
+teste('/ativar Rodrigo pelo Gabriel: avisa nos dois grupos quem ativou e a hora, com os pedidos em aberto', async (ctx) => {
+  estadoDividido(true);
+  respostas.bot_estoque_ativar = { status: 200, body: { ok: true, ativo: 'Rodrigo', anterior: 'Gabriel', dividido: true, ja_ativo: false, por: 'Gabriel', hora: '23:10',
+    grupos: [String(GRUPO_GABRIEL), String(GRUPO_RODRIGO)], pendentes: [{ loja: 'Sharks', hora: '22:50', total: 120, cliente: 'Ana', pago: true }] } };
+  await mandar(ctx.webhook, update('/ativar Rodrigo', { chat: GRUPO_GABRIEL, from: FUNCIONARIO }), 2);
+  const rpc = chamadas.filter(c => c.fn === 'bot_estoque_ativar').pop();
+  assert.strictEqual(rpc.body.p_nome, 'Rodrigo');
+  for (const g of [GRUPO_GABRIEL, GRUPO_RODRIGO]) {
+    const m = enviadas.filter(x => String(x.chat_id) === String(g));
+    assert.strictEqual(m.length, 1, String(g));
+    assert.ok(m[0].text.includes('Estoque ativo agora: *Rodrigo* (ativado pelo Gabriel às 23:10)'), m[0].text);
+    assert.ok(/1 pedido em aberto do estoque do Gabriel/.test(m[0].text) && /Ana/.test(m[0].text), m[0].text);
+  }
+});
+
 async function main() {
   const falsos = await subirFalsos();
 
