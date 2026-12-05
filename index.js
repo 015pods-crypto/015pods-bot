@@ -2175,11 +2175,26 @@ const AVISO_DESFAZER = 'Se não era essa, responda `/desatacado`.';
 // Sem confirmação em duas etapas: marca direto e oferece o desfazer. Pedir
 // "responda ok" no meio do expediente só fazia a correção morrer pela metade —
 // e uma marcação errada tem volta, então travar antes custava mais que desfazer.
+// Estoque dividido: cada vendedor marca atacado só nas vendas do PRÓPRIO grupo
+// (o dono, em qualquer um). Sem a divisão vale a regra antiga (dono e Rodrigo).
+async function podeAtacadoAqui(chatId, userId) {
+  if (ehDono(userId)) return true;
+  const est = await estadoEstoque();
+  if (!est.dividido) return podeMarcarAtacado(userId);
+  try {
+    return (await callRpc('bot_dono_do_grupo', { p_token: BOT_SYNC_TOKEN, p_chat: String(chatId), p_user: String(userId ?? '') })) === true;
+  } catch (err) {
+    console.error('bot_dono_do_grupo:', err.message);
+    return false;
+  }
+}
+
 async function handleAtacado(chatId, from) {
   const userId = from && from.id;
-  if (!podeMarcarAtacado(userId)) {
-    await sendTelegram(chatId,
-      `⛔ Só o dono e o Rodrigo podem marcar atacado.\n_(seu id: \`${userId}\` — pra liberar, cadastre em ROD\\_USER\\_ID no Render)_`);
+  if (!(await podeAtacadoAqui(chatId, userId))) {
+    await sendTelegram(chatId, (await estadoEstoque()).dividido
+      ? '⛔ Cada vendedor marca atacado só nas vendas do próprio grupo.'
+      : `⛔ Só o dono e o Rodrigo podem marcar atacado.\n_(seu id: \`${userId}\` — pra liberar, cadastre em ROD\\_USER\\_ID no Render)_`);
     return;
   }
 
@@ -2214,8 +2229,8 @@ async function handleDesatacado(chatId, from) {
   const m = ultimaMarcacao.get(String(chatId));
   // Quem marcou (escreveu "atacado" na baixa) pode desfazer a própria marca.
   const autorDaMarca = m && m.autor && userId != null && m.autor === String(userId);
-  if (!podeMarcarAtacado(userId) && !autorDaMarca) {
-    await sendTelegram(chatId, '⛔ Só quem marcou, o dono e o Rodrigo podem desfazer a marca de atacado.');
+  if (!autorDaMarca && !(await podeAtacadoAqui(chatId, userId))) {
+    await sendTelegram(chatId, '⛔ Só quem marcou, o dono e o vendedor do grupo podem desfazer a marca de atacado.');
     return;
   }
   if (!m) {

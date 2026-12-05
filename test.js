@@ -4813,6 +4813,20 @@ teste('proteção: venda normal de várias linhas, e venda com +DINHEIRO, contin
   assert.ok(!enviadas.some(m => /parece um texto com vários exemplos/.test(m.text || '')));
 });
 
+
+teste('/atacado solto: o vendedor marca no próprio grupo e é recusado no grupo do outro', async (ctx) => {
+  estadoDividido(true);
+  respostas.bot_ultima_baixa = { status: 200, body: { ok: true, sale_id: 'g1', sale_ids: ['g1'], unidades: 6, itens: '6x Ignite V55 Grape Ice', quando: '05/12 03:00', ja_marcada: false, meia: false } };
+  respostas.bot_marcar_atacado = { status: 200, body: { ok: true, ja_marcada: false } };
+  respostas.bot_dono_do_grupo = (b) => ({ status: 200, body: String(b.p_chat) === String(GRUPO_GABRIEL) && String(b.p_user) === String(FUNCIONARIO) });
+  const [ok] = await mandar(ctx.webhook, update('/atacado', { chat: GRUPO_GABRIEL, from: FUNCIONARIO }));
+  assert.ok(/Marquei como atacado/.test(ok.text), ok.text);
+  const antes = chamadas.filter(c => c.fn === 'bot_marcar_atacado').length;
+  const [nao] = await mandar(ctx.webhook, update('/atacado', { chat: GRUPO_RODRIGO, from: FUNCIONARIO }));
+  assert.ok(/só nas vendas do próprio grupo/.test(nao.text), nao.text);
+  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_marcar_atacado').length, antes, 'nada marcado no grupo do outro');
+});
+
 async function main() {
   const falsos = await subirFalsos();
 
