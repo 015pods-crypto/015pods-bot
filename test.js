@@ -1533,7 +1533,7 @@ teste('REGRESSÃO: "/atacado" + baixas debita tudo e marca tudo', async (ctx) =>
   assert.deepStrictEqual(marca.map(c => c.body.p_sale_id).sort(), ['77', '78']);
 
   // 3. E NUNCA olhar a venda anterior quando a mensagem traz itens.
-  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_ultima_venda').length, 0,
+  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_ultima_baixa').length, 0,
     'mensagem com itens não pode mexer em venda anterior');
 
   assert.ok(resp.text.includes('2x Elfbar 30000 – Cherry'), resp.text);
@@ -1560,7 +1560,7 @@ teste('"atacado" sem barra como cabeçalho vale igual', async (ctx) => {
     chamadas.filter(c => c.fn === 'bot_marcar_atacado').map(c => c.body.p_sale_id).sort(),
     ['1', '2', '3'],
   );
-  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_ultima_venda').length, 0);
+  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_ultima_baixa').length, 0);
 });
 
 teste('cabeçalho de atacado no FIM da mensagem também vale', async (ctx) => {
@@ -1570,7 +1570,7 @@ teste('cabeçalho de atacado no FIM da mensagem também vale', async (ctx) => {
   respostas.bot_marcar_atacado = { status: 200, body: { ok: true, ja_marcada: false } };
   await mandar(ctx.webhook, update('-2 elfbar 30000 cherry\n/atacado'));
   assert.strictEqual(chamadas.filter(c => c.fn === 'bot_marcar_atacado').length, 1);
-  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_ultima_venda').length, 0);
+  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_ultima_baixa').length, 0);
 });
 
 // O pior sintoma do bug era o silêncio.
@@ -1578,7 +1578,7 @@ teste('mensagem com cabeçalho e nenhum item explica, e não toca em venda anter
   const [resp] = await mandar(ctx.webhook, update('/atacado bom dia pessoal'));
   assert.ok(resp.text.includes('Não reconheci item nenhum'), resp.text);
   assert.ok(resp.text.includes('/atacado'), resp.text);
-  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_ultima_venda').length, 0);
+  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_ultima_baixa').length, 0);
   assert.strictEqual(chamadas.filter(c => c.fn === 'bot_marcar_atacado').length, 0);
 });
 
@@ -1590,7 +1590,7 @@ teste('cabeçalho de atacado com linha barrada pela regra de grupo não fica mud
   const todos = enviadas.map(r => r.text).join('\n');
   assert.ok(todos.includes('Reposição é no grupo de reposição') || textos.includes('Reposição'), todos);
   assert.strictEqual(chamadas.filter(c => c.fn === 'bot_movimentar_estoque').length, 0);
-  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_ultima_venda').length, 0);
+  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_ultima_baixa').length, 0);
 });
 
 // --- /atacado sozinho: marca direto, com desfazer -------------------------
@@ -1604,7 +1604,7 @@ const ULTIMA_VENDA = {
 };
 
 teste('/atacado sozinho marca a última venda na hora (sem confirmar)', async (ctx) => {
-  respostas.bot_ultima_venda = ULTIMA_VENDA;
+  respostas.bot_ultima_baixa = ULTIMA_VENDA;
   respostas.bot_marcar_atacado = { status: 200, body: { ok: true, ja_marcada: false } };
 
   const [resp] = await mandar(ctx.webhook, update('/atacado'));
@@ -1619,14 +1619,14 @@ teste('/atacado sozinho marca a última venda na hora (sem confirmar)', async (c
 });
 
 teste('/atacado sozinho usa a janela de 30 minutos', async (ctx) => {
-  respostas.bot_ultima_venda = ULTIMA_VENDA;
+  respostas.bot_ultima_baixa = ULTIMA_VENDA;
   respostas.bot_marcar_atacado = { status: 200, body: { ok: true } };
   await mandar(ctx.webhook, update('/atacado'));
-  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_ultima_venda')[0].body.p_minutos, 30);
+  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_ultima_baixa')[0].body.p_minutos, 30);
 });
 
 teste('"atacado" sozinho, sem barra, também corrige', async (ctx) => {
-  respostas.bot_ultima_venda = ULTIMA_VENDA;
+  respostas.bot_ultima_baixa = ULTIMA_VENDA;
   respostas.bot_marcar_atacado = { status: 200, body: { ok: true, ja_marcada: false } };
   const [resp] = await mandar(ctx.webhook, update('atacado'));
   assert.strictEqual(chamadas.filter(c => c.fn === 'bot_marcar_atacado').length, 1);
@@ -1634,7 +1634,7 @@ teste('"atacado" sozinho, sem barra, também corrige', async (ctx) => {
 });
 
 teste('/desatacado desfaz a marca da venda que acabou de ser marcada', async (ctx) => {
-  respostas.bot_ultima_venda = ULTIMA_VENDA;
+  respostas.bot_ultima_baixa = ULTIMA_VENDA;
   respostas.bot_marcar_atacado = { status: 200, body: { ok: true, ja_marcada: false } };
   respostas.bot_desmarcar_atacado = { status: 200, body: { ok: true } };
 
@@ -1676,7 +1676,7 @@ teste('/desatacado sem marcação recente avisa em vez de chutar', async (ctx) =
 });
 
 teste('/atacado em venda já marcada avisa e oferece desfazer', async (ctx) => {
-  respostas.bot_ultima_venda = {
+  respostas.bot_ultima_baixa = {
     status: 200,
     body: {
       ok: true, sale_id: '77', unidades: 6, itens: '6x Elfbar 30000 Cherry',
@@ -1691,7 +1691,7 @@ teste('/atacado em venda já marcada avisa e oferece desfazer', async (ctx) => {
 });
 
 teste('/atacado sem venda na janela explica o que fazer', async (ctx) => {
-  respostas.bot_ultima_venda = {
+  respostas.bot_ultima_baixa = {
     status: 200, body: { ok: false, erro: 'nenhuma venda do bot nos últimos 30 minutos' },
   };
   const [resp] = await mandar(ctx.webhook, update('/atacado'));
@@ -1701,7 +1701,7 @@ teste('/atacado sem venda na janela explica o que fazer', async (ctx) => {
 });
 
 teste('/atacado cai pra unidades se a venda vier sem o campo itens', async (ctx) => {
-  respostas.bot_ultima_venda = {
+  respostas.bot_ultima_baixa = {
     status: 200, body: { ok: true, sale_id: '77', unidades: 6, quando: '14/09 16:31' },
   };
   respostas.bot_marcar_atacado = { status: 200, body: { ok: true, ja_marcada: false } };
@@ -1714,7 +1714,7 @@ teste('/atacado do Rodrigo é recusado sem ROD_USER_ID, e a recusa mostra o id d
   const [resp] = await mandar(ctx.webhook, update('/atacado', { from: FUNCIONARIO }));
   assert.ok(resp.text.includes('Só o dono e o Rodrigo'), resp.text);
   assert.ok(resp.text.includes(String(FUNCIONARIO)), `a recusa tem que mostrar o id: ${resp.text}`);
-  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_ultima_venda').length, 0);
+  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_ultima_baixa').length, 0);
 });
 
 teste('podeMarcarAtacado: dono sempre; outro só com ROD_USER_ID cadastrado', async (ctx) => {
@@ -1742,12 +1742,12 @@ teste('separarControleAtacado tira a palavra e sinaliza o controle', async (ctx)
 teste('/desatacado não é confundido com cabeçalho de atacado', async (ctx) => {
   const [resp] = await mandar(ctx.webhook, update('/desatacado'));
   assert.ok(resp.text.includes('Não tenho marcação recente'), resp.text);
-  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_ultima_venda').length, 0);
+  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_ultima_baixa').length, 0);
   assert.strictEqual(chamadas.filter(c => c.fn === 'bot_marcar_atacado').length, 0);
 });
 
 teste('/desatacado avisa quando a RPC não existe no banco', async (ctx) => {
-  respostas.bot_ultima_venda = ULTIMA_VENDA;
+  respostas.bot_ultima_baixa = ULTIMA_VENDA;
   respostas.bot_marcar_atacado = { status: 200, body: { ok: true, ja_marcada: false } };
   respostas.bot_desmarcar_atacado = { status: 404, body: { message: 'Could not find the function' } };
 
@@ -1765,7 +1765,7 @@ teste('regressão: baixa normal não vira atacado nem chama nada de atacado', as
   const [resp] = await mandar(ctx.webhook, update('-2 elfbar 30000 cherry'));
   assert.ok(resp.text.includes('Baixa registrada!'), resp.text);
   assert.strictEqual(chamadas.filter(c => c.fn === 'bot_marcar_atacado').length, 0);
-  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_ultima_venda').length, 0);
+  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_ultima_baixa').length, 0);
 });
 
 // --- Quebra varejo/atacado no extrato --------------------------------------
@@ -4741,6 +4741,18 @@ teste('resumo das 3h com estoque dividido: cada grupo recebe o seu e o total do 
   assert.ok(!/Rodrigo/.test(g[0].text), 'o grupo do Gabriel não mostra a comissão do Rodrigo');
   assert.ok(/Nenhuma venda registrada neste grupo/.test(r[0].text) && /Comissão do Rodrigo\* no período: 15 pods/.test(r[0].text), r[0].text);
   assert.strictEqual(enviadas.filter(m => String(m.chat_id) === String(GRUPO_VENDAS)).length, 0, 'nada vai para o grupo antigo');
+});
+
+
+teste('/atacado pega a última baixa DESTE grupo, com todas as linhas, e avisa se está em meia', async (ctx) => {
+  estadoDividido(true);
+  respostas.bot_ultima_baixa = { status: 200, body: { ok: true, sale_id: 'a1', sale_ids: ['a1', 'a2'], unidades: 6, itens: '4x Ignite V55 Grape Ice, 2x Ignite V55 Menthol', quando: '05/12 02:40', ja_marcada: false, meia: true } };
+  respostas.bot_marcar_atacado = { status: 200, body: { ok: true, ja_marcada: false } };
+  const [r] = await mandar(ctx.webhook, update('/atacado', { chat: GRUPO_GABRIEL }));
+  const ub = chamadas.filter(c => c.fn === 'bot_ultima_baixa');
+  assert.strictEqual(ub[ub.length - 1].body.p_chat, String(GRUPO_GABRIEL));
+  assert.deepStrictEqual(chamadas.filter(c => c.fn === 'bot_marcar_atacado').map(c => c.body.p_sale_id), ['a1', 'a2']);
+  assert.ok(/Marquei como atacado/.test(r.text) && /metade do valor de atacado para cada um/.test(r.text), r.text);
 });
 
 async function main() {

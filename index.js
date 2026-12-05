@@ -2089,21 +2089,23 @@ function descricaoVenda(d) {
 
 // Candidato da correção manual: última venda do bot dentro da janela. Não marca
 // nada — só diz qual é.
-async function ultimaVenda() {
+// A última baixa DESTE chat, com todas as linhas da mensagem: a mesma venda
+// que o /meia pega. Assim /atacado e /meia valem juntos, em qualquer ordem.
+async function ultimaVenda(chatId) {
   try {
-    const d = await callRpc('bot_ultima_venda', {
-      p_token: BOT_SYNC_TOKEN, p_minutos: ATACADO_JANELA_MIN,
+    const d = await callRpc('bot_ultima_baixa', {
+      p_token: BOT_SYNC_TOKEN, p_minutos: ATACADO_JANELA_MIN, p_chat: chatId != null ? String(chatId) : null,
     });
     if (!d || d.ok === false) {
       return { ok: false, msg: (d && (d.erro || d.msg)) || 'Não achei a última venda.' };
     }
     return { ok: true, ...d };
   } catch (err) {
-    console.error('bot_ultima_venda:', err.message);
+    console.error('bot_ultima_baixa:', err.message);
     return {
       ok: false,
       msg: rpcAusente(err.message)
-        ? 'A RPC `bot_ultima_venda` não existe no banco — falta rodar o SQL do atacado.'
+        ? 'A RPC `bot_ultima_baixa` não existe no banco — falta rodar o SQL do atacado.'
         : 'Erro ao falar com o servidor.',
     };
   }
@@ -2170,7 +2172,7 @@ async function handleAtacado(chatId, from) {
     return;
   }
 
-  const venda = await ultimaVenda();
+  const venda = await ultimaVenda(chatId);
   if (!venda.ok) {
     await sendTelegram(chatId,
       `⚠️ ${venda.msg}\n_Pra lançar um pedido de atacado agora, mande \`/atacado\` e cole as linhas de baixa embaixo._`);
@@ -2178,17 +2180,21 @@ async function handleAtacado(chatId, from) {
   }
 
   const texto = `${descricaoVenda(venda)} (${String(venda.quando ?? '')})`;
+  const ids = (Array.isArray(venda.sale_ids) && venda.sale_ids.length ? venda.sale_ids : [venda.sale_id]).map(String);
+  const notaMeia = venda.meia ? '\n🤝 _Está como meia comissão: metade do valor de atacado para cada um._' : '';
   if (venda.ja_marcada) {
-    lembrarMarcacao(chatId, [venda.sale_id], texto);
-    await sendTelegram(chatId, `🏷️ A última venda já estava marcada como atacado: *${escapeMd(texto)}*.\n${AVISO_DESFAZER}`);
+    lembrarMarcacao(chatId, ids, texto);
+    await sendTelegram(chatId, `🏷️ A última venda já estava marcada como atacado: *${escapeMd(texto)}*.${notaMeia}\n${AVISO_DESFAZER}`);
     return;
   }
 
-  const marca = await marcarAtacado(venda.sale_id);
-  if (!marca.ok) { await sendTelegram(chatId, `⚠️ ${marca.msg}`); return; }
+  for (const id of ids) {
+    const marca = await marcarAtacado(id);
+    if (!marca.ok) { await sendTelegram(chatId, `⚠️ ${marca.msg}`); return; }
+  }
 
-  lembrarMarcacao(chatId, [venda.sale_id], texto);
-  await sendTelegram(chatId, `🏷️ Marquei como atacado: *${escapeMd(texto)}*.\n${AVISO_DESFAZER}`);
+  lembrarMarcacao(chatId, ids, texto);
+  await sendTelegram(chatId, `🏷️ Marquei como atacado: *${escapeMd(texto)}*.${notaMeia}\n${AVISO_DESFAZER}`);
 }
 
 // /desatacado — tira a marca da última venda (ou vendas) que ESTE chat marcou.
