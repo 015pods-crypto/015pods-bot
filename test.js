@@ -83,7 +83,7 @@ async function subirFalsos() {
     const fn = req.url.split('/').pop();
     let body = null;
     try { body = JSON.parse(raw); } catch (_) {}
-    chamadas.push({ fn, body });
+    chamadas.push({ fn, body, headers: req.headers });
     // Resposta pode ser função de (body): é o que permite a mesma RPC devolver
     // coisas diferentes por p_tipo (bot_despesas_rod despesa vs dinheiro).
     const bruta = respostas[fn];
@@ -5323,6 +5323,251 @@ teste('semToken e splitMessage: tira o token; corta resposta grande em partes < 
   const partes = ctx.mod.splitMessage(grande);
   assert.ok(partes.length >= 5 && partes.every(p => p.length <= 3800), partes.map(p => p.length).join(','));
   assert.strictEqual(partes.join('\n').replace(/\n/g, ''), grande.replace(/\n/g, ''));
+});
+
+
+// ---------------------------------------------------------------------------
+// ESTOQUE DIVIDIDO (Rodrigo / Gabriel)
+// ---------------------------------------------------------------------------
+const GRUPO_GABRIEL = -301;
+const GRUPO_RODRIGO = -302;
+function estadoDividido(dividido = true, grupos = true) {
+  respostas.bot_estoque_estado = { status: 200, body: {
+    dividido, ativo: { nome: 'Rodrigo' }, grupo_antigo: String(GRUPO_VENDAS),
+    estoques: [
+      { nome: 'Gabriel', chat_id: grupos ? String(GRUPO_GABRIEL) : null },
+      { nome: 'Rodrigo', chat_id: grupos ? String(GRUPO_RODRIGO) : null },
+    ] } };
+}
+const baixaEstoqueOk = (extra = {}) => ({ status: 200, body: {
+  resultados: [{ status: 'ok', direction: 'baixa', qty: 1, model: 'Ignite V80', flavor: 'Grape Ice', stock_after: 2, sale_id: 's1', flavor_id: 'f1' }],
+  resumo: { ok: 1, erros: 0, total: 1 }, vendedor: 'Gabriel', ...extra } });
+
+teste('estoque: chave desligada — baixa no grupo antigo segue igual e leva os cabeçalhos de origem', async (ctx) => {
+  estadoDividido(false);
+  respostas.bot_movimentar_estoque = baixaEstoqueOk({ vendedor: 'Rodrigo' });
+  const [resp] = await mandar(ctx.webhook, update('-1 Ignite V80 Grape Ice', { from: FUNCIONARIO, nome: 'Rodrigo' }));
+  const rpc = chamadas.filter(c => c.fn === 'bot_movimentar_estoque');
+  assert.strictEqual(rpc.length, 1);
+  assert.strictEqual(rpc[0].headers['x-bot-chat'], String(GRUPO_VENDAS));
+  assert.strictEqual(rpc[0].headers['x-bot-user'], String(FUNCIONARIO));
+  assert.strictEqual(rpc[0].body.p_meta.estoque, undefined);
+  assert.ok(/Venda de: Rodrigo/.test(resp.text), resp.text);
+  assert.ok(!/Estoque:/.test(resp.text), 'sem a linha de estoque com a chave desligada');
+});
+
+teste('estoque: grupo "Comprovantes Gabriel" é ligado pelo nome e, antes da virada, só espera', async (ctx) => {
+  estadoDividido(false, false);
+  respostas.bot_estoque_grupo = (b) => {
+    estadoDividido(false, true);
+    return { status: 200, body: { ok: true, ja: false, nome: 'Gabriel' } };
+  };
+  const upd = update('oi', { chat: GRUPO_GABRIEL });
+  upd.message.chat.title = 'Comprovantes Gabriel';
+  const [boasVindas] = await mandar(ctx.webhook, upd);
+  const liga = chamadas.filter(c => c.fn === 'bot_estoque_grupo');
+  assert.strictEqual(liga.length, 1);
+  assert.strictEqual(liga[0].body.p_chat_id, String(GRUPO_GABRIEL));
+  assert.strictEqual(liga[0].body.p_titulo, 'Comprovantes Gabriel');
+  assert.ok(/estoque do Gabriel/.test(boasVindas.text) && /virada/.test(boasVindas.text), boasVindas.text);
+
+  const upd2 = update('-1 Ignite V80 Grape Ice', { chat: GRUPO_GABRIEL });
+  upd2.message.chat.title = 'Comprovantes Gabriel';
+  const [aviso] = await mandar(ctx.webhook, upd2);
+  assert.ok(/começa a valer na virada/.test(aviso.text), aviso.text);
+  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_movimentar_estoque').length, 0, 'nada é lançado antes da virada');
+});
+
+teste('estoque: grupo antigo com outro papel nunca vira grupo de estoque', async (ctx) => {
+  estadoDividido(false, false);
+  respostas.bot_movimentar_estoque = baixaEstoqueOk();
+  const upd = update('-1 Ignite V80 Grape Ice');
+  upd.message.chat.title = 'COMPROVANTES Rodrigo';
+  await mandar(ctx.webhook, upd);
+  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_estoque_grupo').length, 0);
+  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_movimentar_estoque').length, 1);
+});
+
+teste('estoque dividido: baixa no grupo do Gabriel sai do estoque dele, seja quem for que mandou', async (ctx) => {
+  estadoDividido(true);
+  respostas.bot_movimentar_estoque = baixaEstoqueOk({ estoque: 'Gabriel' });
+  const [resp] = await mandar(ctx.webhook, update('-1 Ignite V80 Grape Ice', { chat: GRUPO_GABRIEL, from: DONO }));
+  const rpc = chamadas.filter(c => c.fn === 'bot_movimentar_estoque');
+  assert.strictEqual(rpc.length, 1);
+  assert.strictEqual(String(rpc[0].body.p_meta.chat_id), String(GRUPO_GABRIEL));
+  assert.strictEqual(rpc[0].headers['x-bot-chat'], String(GRUPO_GABRIEL));
+  assert.ok(/Estoque: Gabriel/.test(resp.text) && /Venda de: Gabriel/.test(resp.text), resp.text);
+});
+
+teste('estoque dividido: entrada no grupo do vendedor continua recusada (é no de reposição)', async (ctx) => {
+  estadoDividido(true);
+  const [resp] = await mandar(ctx.webhook, update('+5 Ignite V80 Grape Ice', { chat: GRUPO_GABRIEL }));
+  assert.ok(/Reposição é no grupo de reposição/.test(resp.text), resp.text);
+  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_movimentar_estoque').length, 0);
+});
+
+teste('estoque dividido: grupo antigo fica só para consulta (baixa e comprovante avisam)', async (ctx) => {
+  estadoDividido(true);
+  const [resp] = await mandar(ctx.webhook, update('-1 Ignite V80 Grape Ice'));
+  assert.ok(/só para consulta/.test(resp.text), resp.text);
+  const [resp2] = await mandar(ctx.webhook, updateArquivo({}));
+  assert.ok(/só para consulta/.test(resp2.text), resp2.text);
+  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_movimentar_estoque').length, 0);
+  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_comprovante_registrar').length, 0);
+  // consulta continua
+  respostas.bot_ler_estoque = { status: 200, body: [{ modelo: 'Ignite V80', marca: 'Ignite', total: 3, sabores: [{ sabor: 'Grape Ice', qty: 3 }] }] };
+  const [resp3] = await mandar(ctx.webhook, update('/estoque total'));
+  assert.ok(/Estoque atual/.test(resp3.text), resp3.text);
+});
+
+teste('estoque dividido: baixa de fora dos grupos pergunta de qual estoque e entende a resposta', async (ctx) => {
+  estadoDividido(true);
+  respostas.bot_movimentar_estoque = (b) => (b.p_meta && b.p_meta.estoque)
+    ? baixaEstoqueOk({ estoque: 'Gabriel' })
+    : { status: 200, body: { resultados: [], precisa_estoque: true, estoques: ['Gabriel', 'Rodrigo'] } };
+  const [perg] = await mandar(ctx.webhook, update('-1 Ignite V80 Grape Ice', { chat: DONO, tipo: 'private' }));
+  assert.ok(/De qual estoque/.test(perg.text) && /Gabriel ou Rodrigo/.test(perg.text), perg.text);
+  const [resp] = await mandar(ctx.webhook, update('é do gabriel', { chat: DONO, tipo: 'private' }));
+  const rpc = chamadas.filter(c => c.fn === 'bot_movimentar_estoque');
+  assert.strictEqual(rpc.length, 2);
+  assert.strictEqual(rpc[1].body.p_meta.estoque, 'é do gabriel');
+  assert.strictEqual(rpc[1].headers['x-bot-estoque'], 'e do gabriel');
+  assert.deepStrictEqual(rpc[1].body.p_items, rpc[0].body.p_items);
+  assert.ok(/Estoque: Gabriel/.test(resp.text), resp.text);
+  // a pergunta foi consumida: outra mensagem curta não relança nada
+  await mandar(ctx.webhook, update('valeu', { chat: DONO, tipo: 'private' }), { esperaResposta: false });
+  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_movimentar_estoque').length, 2);
+});
+
+teste('estoque dividido: resposta que não dá para entender pergunta de novo e depois desiste sem lançar', async (ctx) => {
+  estadoDividido(true);
+  respostas.bot_movimentar_estoque = { status: 200, body: { resultados: [], precisa_estoque: true } };
+  await mandar(ctx.webhook, update('-1 Ignite V80 Grape Ice', { chat: DONO, tipo: 'private' }));
+  const [r2] = await mandar(ctx.webhook, update('sei lá', { chat: DONO, tipo: 'private' }));
+  assert.ok(/Não entendi de qual estoque/.test(r2.text), r2.text);
+  const [r3] = await mandar(ctx.webhook, update('hmm', { chat: DONO, tipo: 'private' }));
+  assert.ok(/Nada foi lançado/.test(r3.text), r3.text);
+  await mandar(ctx.webhook, update('gabriel', { chat: DONO, tipo: 'private' }), { esperaResposta: false });
+  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_movimentar_estoque').length, 3);
+});
+
+teste('estoque: entrada com o nome em cima da lista diz ao banco onde entra', async (ctx) => {
+  estadoDividido(true);
+  respostas.bot_movimentar_estoque = { status: 200, body: {
+    resultados: [
+      { status: 'ok', direction: 'entrada', qty: 5, model: 'Ignite V80', flavor: 'Grape Ice', stock_after: 7, flavor_id: 'f1' },
+      { status: 'ok', direction: 'entrada', qty: 2, model: 'Elfbar 40000', flavor: 'Ice King', stock_after: 2, flavor_id: 'f2' },
+    ], resumo: { ok: 2, erros: 0, total: 2 }, vendedor: 'Rodrigo', estoque: 'Gabriel' } };
+  const [resp] = await mandar(ctx.webhook, update('Gabriel\n+5 Ignite V80 Grape Ice\nElfbar 40000 ice king 2', { chat: GRUPO_REPOSICAO, from: FUNCIONARIO }));
+  const rpc = chamadas.filter(c => c.fn === 'bot_movimentar_estoque');
+  assert.strictEqual(rpc.length, 1);
+  assert.strictEqual(rpc[0].body.p_meta.estoque, 'Gabriel');
+  assert.strictEqual(rpc[0].headers['x-bot-estoque'], 'Gabriel');
+  assert.ok(rpc[0].body.p_items.every(i => !/gabriel/i.test(i.produto)), JSON.stringify(rpc[0].body.p_items));
+  assert.ok(/Estoque: Gabriel/.test(resp.text), resp.text);
+});
+
+teste('estoque: entrada só com itens sem prefixo e nome em cima (formato da reposição)', async (ctx) => {
+  estadoDividido(true);
+  respostas.bot_movimentar_estoque = { status: 200, body: {
+    resultados: [{ status: 'ok', direction: 'entrada', qty: 2, model: 'Elfbar 40000', flavor: 'Ice King', stock_after: 2, flavor_id: 'f2' }],
+    resumo: { ok: 1, erros: 0, total: 1 }, estoque: 'Rodrigo' } };
+  await mandar(ctx.webhook, update('Estoque do Rodrigo:\nElfbar 40000 ice king 2', { chat: GRUPO_REPOSICAO, from: FUNCIONARIO }));
+  const rpc = chamadas.filter(c => c.fn === 'bot_movimentar_estoque');
+  assert.strictEqual(rpc.length, 1);
+  assert.strictEqual(rpc[0].body.p_meta.estoque, 'Rodrigo');
+  assert.deepStrictEqual(rpc[0].body.p_items, [{ produto: 'Elfbar 40000 ice king', qty: 2 }]);
+});
+
+teste('/ativar avisa o estoque ativo nos grupos e lista os pedidos em aberto do anterior', async (ctx) => {
+  estadoDividido(true);
+  respostas.bot_estoque_ativar = { status: 200, body: { ok: true, ja_ativo: false, ativo: 'Gabriel', anterior: 'Rodrigo', dividido: true,
+    grupos: [String(GRUPO_GABRIEL), String(GRUPO_RODRIGO)],
+    pendentes: [
+      { loja: '015 Pods', ref: 'abc', cliente: 'João', total: 120, hora: '05/12 16:40', pago: true },
+      { loja: 'Sharks Pods', ref: '1700', cliente: 'Maria', total: 89.9, hora: '05/12 16:55', pago: false },
+    ] } };
+  const msgs = await mandar(ctx.webhook, update('/ativar', { chat: GRUPO_GABRIEL, from: FUNCIONARIO, nome: 'Gabriel' }));
+  await new Promise(r => setTimeout(r, 80));
+  const rpc = chamadas.filter(c => c.fn === 'bot_estoque_ativar');
+  assert.strictEqual(rpc.length, 1);
+  assert.strictEqual(rpc[0].body.p_nome, null);
+  assert.strictEqual(rpc[0].body.p_meta.user_id, String(FUNCIONARIO));
+  const avisos = enviadas.filter(m => /Estoque ativo agora: \*Gabriel\*/.test(m.text));
+  assert.deepStrictEqual(avisos.map(m => String(m.chat_id)).sort(), [String(GRUPO_GABRIEL), String(GRUPO_RODRIGO)].sort());
+  assert.ok(/Tem 2 pedidos em aberto do estoque do Rodrigo/.test(msgs[0].text), msgs[0].text);
+  assert.ok(/João/.test(msgs[0].text) && /já pago/.test(msgs[0].text));
+});
+
+teste('/ativar Gabriel (sócio) manda o nome; erro do banco aparece simples', async (ctx) => {
+  estadoDividido(false);
+  respostas.bot_estoque_ativar = { status: 200, body: { ok: false, erro: 'Você só pode ativar o seu estoque. Mande /ativar sem nome.' } };
+  const [resp] = await mandar(ctx.webhook, update('/ativar Gabriel', { from: FUNCIONARIO }));
+  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_estoque_ativar')[0].body.p_nome, 'Gabriel');
+  assert.ok(/só pode ativar o seu estoque/.test(resp.text), resp.text);
+});
+
+teste('/ativar com a chave desligada avisa que a divisão ainda não está valendo', async (ctx) => {
+  estadoDividido(false);
+  respostas.bot_estoque_ativar = { status: 200, body: { ok: true, ativo: 'Rodrigo', anterior: null, dividido: false, grupos: [], pendentes: [] } };
+  const [resp] = await mandar(ctx.webhook, update('/ativar', { from: FUNCIONARIO }));
+  assert.ok(/Estoque ativo agora: \*Rodrigo\*/.test(resp.text) && /ainda não está ligada/.test(resp.text), resp.text);
+});
+
+teste('/meia marca a última baixa e /meia desfazer tira', async (ctx) => {
+  estadoDividido(false);
+  respostas.bot_meia = (b) => ({ status: 200, body: b.p_desfazer
+    ? { ok: true, desfeito: true, estava_marcada: true, itens: '1x Ignite V80 Grape Ice', dono: 'Rodrigo', outro: 'Gabriel', quando: '05/12 10:00' }
+    : { ok: true, desfeito: false, ja_marcada: false, itens: '1x Ignite V80 Grape Ice', dono: 'Rodrigo', outro: 'Gabriel', quando: '05/12 10:00', unidades: 1 } });
+  const [resp] = await mandar(ctx.webhook, update('/meia', { from: FUNCIONARIO }));
+  assert.ok(/Meia comissão/.test(resp.text) && /Metade para Rodrigo, metade para Gabriel/.test(resp.text), resp.text);
+  const [resp2] = await mandar(ctx.webhook, update('/meia desfazer', { from: FUNCIONARIO }));
+  const rpc = chamadas.filter(c => c.fn === 'bot_meia');
+  assert.strictEqual(rpc[0].body.p_desfazer, false);
+  assert.strictEqual(rpc[1].body.p_desfazer, true);
+  assert.strictEqual(String(rpc[0].body.p_meta.chat_id), String(GRUPO_VENDAS));
+  assert.ok(/desfeita/.test(resp2.text), resp2.text);
+});
+
+teste('estoque dividido: /estoque no grupo do Gabriel mostra o estoque dele; com nome, o do outro', async (ctx) => {
+  estadoDividido(true);
+  const corpo = [{ modelo: 'Ignite V80', marca: 'Ignite', total: 3, sabores: [{ sabor: 'Grape Ice', qty: 3 }] }];
+  respostas.bot_ler_estoque_de = { status: 200, body: corpo };
+  respostas.bot_ler_estoque = { status: 200, body: corpo };
+  const [resp] = await mandar(ctx.webhook, update('/estoque', { chat: GRUPO_GABRIEL }));
+  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_ler_estoque_de')[0].body.p_estoque, 'Gabriel');
+  assert.ok(/Estoque atual — Gabriel/.test(resp.text), resp.text);
+  await mandar(ctx.webhook, update('/estoque detalhado rodrigo', { chat: GRUPO_GABRIEL }));
+  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_ler_estoque_de')[1].body.p_estoque, 'Rodrigo');
+  await mandar(ctx.webhook, update('/estoque total', { chat: GRUPO_GABRIEL }));
+  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_ler_estoque').length, 1);
+});
+
+teste('estoque: uso de comando é contado e nunca derruba a resposta', async (ctx) => {
+  estadoDividido(false);
+  respostas.bot_uso_registrar = { status: 500, body: { message: 'fora do ar' } };
+  respostas.bot_ler_estoque = { status: 200, body: [] };
+  const [resp] = await mandar(ctx.webhook, update('/estoque'));
+  await new Promise(r => setTimeout(r, 50));
+  const uso = chamadas.filter(c => c.fn === 'bot_uso_registrar');
+  assert.strictEqual(uso.length, 1);
+  assert.strictEqual(uso[0].body.p_chave, '/estoque');
+  assert.ok(/Estoque vazio/.test(resp.text), resp.text);
+});
+
+teste('estoque: entender o nome do jeito que a pessoa escrever', async (ctx) => {
+  const est = { estoques: [{ nome: 'Gabriel' }, { nome: 'Rodrigo' }] };
+  const f = ctx.mod.estoqueDoTexto;
+  assert.strictEqual(f('Rodrigo', est), 'Rodrigo');
+  assert.strictEqual(f('do rod', est), 'Rodrigo');
+  assert.strictEqual(f('é do gabriel', est), 'Gabriel');
+  assert.strictEqual(f('gabi', est), 'Gabriel');
+  assert.strictEqual(f('G', est), 'Gabriel');
+  assert.strictEqual(f('rodrigo e gabriel', est), null);
+  assert.strictEqual(f('sim', est), null);
+  assert.strictEqual(ctx.mod.ehLinhaDeEstoque('Gabriel:', est), true);
+  assert.strictEqual(ctx.mod.ehLinhaDeEstoque('Elfbar 40000 grape 5', est), false);
+  assert.strictEqual(ctx.mod.ehLinhaDeEstoque('+5 Gabriel', est), false);
 });
 
 async function main() {

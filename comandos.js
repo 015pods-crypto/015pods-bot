@@ -13,6 +13,8 @@ const GRUPOS = [
         { nome: 'Baixa', desc: 'dá baixa da venda, uma linha por item', ex: '-1 Ignite 5500 Grape Ice', chaves: ['baixa'] },
         { nome: '/atacado', desc: 'venda de atacado (itens embaixo) ou marca a última venda', ex: '/atacado', chaves: ['/atacado'] },
         { nome: '/desatacado', desc: 'desfaz o atacado da última venda', ex: '/desatacado', chaves: ['/desatacado'] },
+        { nome: '/meia', desc: 'meia comissão: os dois trabalharam na última venda', ex: '/meia', chaves: ['/meia'] },
+        { nome: '/ativar', desc: 'ao assumir o turno: os sites passam a mostrar o seu estoque', ex: '/ativar', chaves: ['/ativar'] },
         { nome: '/poddomes', desc: 'seu pod grátis do mês (sem comissão)', ex: '/poddomes Ignite V55 Grape Ice', chaves: ['/poddomes'] },
         { nome: '/stories', desc: 'foto do stories com /stories na legenda (bônus)', ex: '/stories', chaves: ['/stories'] },
       ]],

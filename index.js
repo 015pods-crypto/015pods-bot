@@ -78,6 +78,7 @@ const COMANDOS = [
   '/setgrupoatualizacoes', '/nova', '/lista', '/feito', '/feitas', '/reabrir',
   '/apagar', '/instrucoes', '/fechamento', '/consignado', '/troca', '/sou', '/meuid', '/idgrupo',
   '/poddomes', '/poddomes_desfazer', '/stories', '/levar', '/tirar', '/setgrupoestoque2', '/contagem', '/atualizar', '/comandos',
+  '/ativar', '/meia', '/setgrupoestoque',
 ];
 
 // Estoque agora vive no Supabase. Toda leitura/escrita passa por RPCs:
@@ -86,6 +87,20 @@ const COMANDOS = [
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY;
 const BOT_SYNC_TOKEN = process.env.BOT_SYNC_TOKEN;
+
+// De onde veio a mensagem que está sendo atendida (grupo, pessoa e, quando ela
+// disse, o estoque). O banco usa isso para saber de qual estoque é o movimento
+// quando o estoque está dividido. Só texto simples: cabeçalho não leva acento.
+function cabecalhosEstoque() {
+  const ctx = contextoErro.getStore();
+  if (!ctx) return {};
+  const limpo = (v) => String(v).normalize('NFD').replace(/[^\x20-\x7e]/g, '').trim().slice(0, 60);
+  const h = {};
+  if (ctx.chat != null && limpo(ctx.chat)) h['x-bot-chat'] = limpo(ctx.chat);
+  if (ctx.user != null && limpo(ctx.user)) h['x-bot-user'] = limpo(ctx.user);
+  if (ctx.estoque && limpo(ctx.estoque)) h['x-bot-estoque'] = limpo(ctx.estoque);
+  return h;
+}
 
 async function callRpc(fn, body) {
   if (!SUPABASE_URL || !SUPABASE_ANON_KEY) throw new Error('SUPABASE_URL/SUPABASE_ANON_KEY não definidos');
@@ -97,6 +112,7 @@ async function callRpc(fn, body) {
       apikey: SUPABASE_ANON_KEY,
       Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
       'Content-Type': 'application/json',
+      ...cabecalhosEstoque(),
     },
     body: JSON.stringify(body),
   });
@@ -178,8 +194,10 @@ async function sendTelegram(chatId, text) {
 
 // Lê o estoque da RPC bot_ler_estoque (retorno agrupado por modelo) e achata
 // para a lista { modelo, sabor, qtd } que os handlers de leitura consomem.
-async function readEstoque() {
-  const data = await callRpc('bot_ler_estoque', { p_token: BOT_SYNC_TOKEN });
+async function readEstoque(estoqueNome) {
+  const data = estoqueNome
+    ? await callRpc('bot_ler_estoque_de', { p_token: BOT_SYNC_TOKEN, p_filtro: 'todos', p_estoque: estoqueNome })
+    : await callRpc('bot_ler_estoque', { p_token: BOT_SYNC_TOKEN });
   const produtos = [];
   for (const grupo of data || []) {
     const modelo = (grupo.modelo || '').toString().trim();
@@ -277,6 +295,215 @@ async function gravarConfig(key, valor) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// ESTOQUE DIVIDIDO (Rodrigo / Gabriel)
+//
+// Cada vendedor tem o estoque dele e um grupo "Comprovantes <nome>". O grupo
+// define o estoque: baixa e comprovante mandados lá saem do estoque daquele
+// vendedor e contam para ele, seja quem for que mandou. Tudo isso só vale com
+// a chave `estoque_dividido` ligada no banco; desligada, o bot age como antes.
+// ---------------------------------------------------------------------------
+const ESTADO_ESTOQUE_MS = 20000;
+let _estadoEstoque = null;
+let _estadoEstoqueEm = 0;
+const ESTADO_ESTOQUE_PADRAO = () => ({ dividido: false, ativo: null, estoques: [], grupoAntigo: VENDAS_CHAT_ID });
+
+async function estadoEstoque(forcar = false) {
+  if (!forcar && _estadoEstoque && Date.now() - _estadoEstoqueEm < ESTADO_ESTOQUE_MS) return _estadoEstoque;
+  try {
+    const d = await contextoErro.run(null, () => callRpc('bot_estoque_estado', { p_token: BOT_SYNC_TOKEN }));
+    _estadoEstoque = {
+      dividido: !!(d && d.dividido),
+      ativo: (d && d.ativo) || null,
+      estoques: Array.isArray(d && d.estoques) ? d.estoques : [],
+      grupoAntigo: String((d && d.grupo_antigo) || VENDAS_CHAT_ID),
+    };
+    _estadoEstoqueEm = Date.now();
+  } catch (err) {
+    // Sem resposta do banco: vale o último estado conhecido; sem nenhum, o
+    // bot age como antes da divisão (o banco ainda barra o que não pode).
+    console.error('bot_estoque_estado:', err.message);
+    if (!_estadoEstoque) return { ...ESTADO_ESTOQUE_PADRAO(), falhou: true };
+  }
+  return _estadoEstoque;
+}
+
+// "Gabriel", "do rod", "é do gabriel:" -> nome do estoque; null se não der
+// para saber (nenhum ou mais de um). Mesma regra do banco (estoque_por_nome).
+function estoqueDoTexto(texto, est) {
+  const t = semAcento(String(texto || '')).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  if (!t) return null;
+  const palavras = t.split(' ');
+  const achados = (est.estoques || []).filter(e => {
+    const n = semAcento(String(e.nome || '')).toLowerCase();
+    return t === n.slice(0, 1) || palavras.some(w => w.length >= 3 && w.slice(0, 3) === n.slice(0, 3));
+  });
+  return achados.length === 1 ? achados[0].nome : null;
+}
+
+// Linha que é só o nome de um estoque ("Gabriel", "Estoque do Rodrigo:"),
+// usada em cima da lista de entrada.
+function ehLinhaDeEstoque(linha, est) {
+  const t = String(linha || '').trim();
+  if (!t || /\d/.test(t) || /^[-+/]/.test(t) || t.split(/\s+/).length > 4) return false;
+  return !!estoqueDoTexto(t, est);
+}
+
+function tituloEhComprovantes(titulo) {
+  return /comprovante/.test(semAcento(String(titulo || '')).toLowerCase());
+}
+
+// Grupos com "comprovante" no nome que o banco não quis ligar: não insiste a
+// cada mensagem.
+const gruposRecusados = new Map();
+
+// Nome do vendedor dono deste grupo, ou null. Grupo novo chamado
+// "Comprovantes <nome>" é ligado sozinho na primeira mensagem (como o do
+// Estoque 2). `conhecidos` = grupos que já têm outro papel: nunca viram estoque.
+async function vendedorDoGrupo(chat, conhecidos) {
+  if (!chat || chat.type === 'private') return null;
+  const id = String(chat.id);
+  let est = await estadoEstoque();
+  const achou = est.estoques.find(e => e.chat_id && String(e.chat_id) === id);
+  if (achou) return achou.nome;
+  if (est.falhou || conhecidos.includes(id) || !tituloEhComprovantes(chat.title)) return null;
+  if (!est.estoques.some(e => !e.chat_id)) return null;
+  if ((gruposRecusados.get(id) || 0) > Date.now()) return null;
+  try {
+    const r = await callRpc('bot_estoque_grupo', { p_token: BOT_SYNC_TOKEN, p_chat_id: id, p_titulo: chat.title || '' });
+    if (r && r.ok) {
+      est = await estadoEstoque(true);
+      if (!r.ja) await sendTelegram(id, textoGrupoLigado(r.nome, est.dividido));
+      return r.nome;
+    }
+    gruposRecusados.set(id, Date.now() + 10 * 60 * 1000);
+  } catch (err) {
+    console.error('bot_estoque_grupo:', err.message);
+  }
+  return null;
+}
+
+function textoGrupoLigado(nome, dividido) {
+  const n = escapeMd(String(nome));
+  return [
+    `✅ Este grupo agora é o do *estoque do ${n}*.`,
+    dividido
+      ? `Baixa e comprovante mandados aqui saem do estoque do ${n} e contam para ele, seja quem for que mandar.`
+      : `Ele começa a valer na virada do estoque. Até lá, baixa e comprovante continuam no grupo antigo.`,
+    '',
+    'Ao assumir o turno, mande `/ativar` para os sites mostrarem o seu estoque.',
+  ].join('\n');
+}
+
+const AVISO_GRUPO_ANTIGO = '⚠️ Este grupo ficou só para consulta. Baixa e comprovante agora vão no grupo *Comprovantes* do seu estoque (Rodrigo ou Gabriel).';
+const AVISO_GRUPO_EM_ESPERA = '⏳ Este grupo começa a valer na virada do estoque. Por enquanto, baixa e comprovante vão no grupo antigo.';
+
+// Grupos que recebem os avisos de venda (resumo, fechamento, lembrete): os
+// dois "Comprovantes" depois da virada; o grupo antigo antes dela.
+async function gruposVendas() {
+  const est = await estadoEstoque();
+  const ids = est.dividido ? est.estoques.map(e => e.chat_id).filter(Boolean).map(String) : [];
+  return ids.length ? ids : [VENDAS_CHAT_ID];
+}
+async function ehChatDeVendas(chatId) {
+  const k = String(chatId);
+  return k === VENDAS_CHAT_ID || (await gruposVendas()).includes(k);
+}
+async function sendVendas(texto) {
+  for (const id of await gruposVendas()) await sendTelegram(id, texto);
+}
+
+// Pergunta "de qual estoque?" esperando resposta: chat:pessoa -> o que foi mandado.
+const perguntasEstoque = new Map();
+const PERGUNTA_ESTOQUE_MS = 10 * 60 * 1000;
+function guardarPerguntaEstoque(chatId, from, dados) {
+  perguntasEstoque.set(`${chatId}:${from && from.id}`, { ...dados, expira: Date.now() + PERGUNTA_ESTOQUE_MS });
+}
+function perguntaEstoquePendente(chatId, fromId) {
+  const k = `${chatId}:${fromId}`;
+  const p = perguntasEstoque.get(k);
+  if (!p) return null;
+  if (p.expira < Date.now()) { perguntasEstoque.delete(k); return null; }
+  return p;
+}
+function textoPerguntaEstoque(est, repetida) {
+  const nomes = (est.estoques || []).map(e => e.nome);
+  const opcoes = nomes.length ? nomes.join(' ou ') : 'Rodrigo ou Gabriel';
+  return repetida
+    ? `🤔 Não entendi de qual estoque é. Responda só o nome: ${opcoes}.`
+    : `📦 De qual estoque é? Responda aqui: ${opcoes}.\n_Nada foi lançado ainda._`;
+}
+
+// /ativar — o vendedor ativa o estoque dele ao assumir o turno; sócio ativa
+// qualquer um (`/ativar Gabriel`). Os sites passam a mostrar esse estoque.
+function textoAtivado(d) {
+  const linhas = [`✅ Estoque ativo agora: *${escapeMd(String(d.ativo))}*`];
+  if (!d.dividido) linhas.push('_A divisão do estoque ainda não está ligada: os sites e as baixas seguem como hoje._');
+  const pend = Array.isArray(d.pendentes) ? d.pendentes : [];
+  if (pend.length && d.anterior) {
+    linhas.push('', `📦 Tem ${pend.length} pedido${pend.length > 1 ? 's' : ''} em aberto do estoque do ${escapeMd(String(d.anterior))} (quem estava antes entrega):`);
+    for (const p of pend.slice(0, 15)) {
+      linhas.push(`• ${escapeMd(String(p.loja || ''))} · ${escapeMd(String(p.hora || ''))} · ${fmtValor(p.total)} · ${escapeMd(String(p.cliente || 'sem nome'))}${p.pago ? ' · já pago' : ''}`);
+    }
+    if (pend.length > 15) linhas.push(`_…e mais ${pend.length - 15}._`);
+  }
+  return linhas.join('\n');
+}
+
+async function handleAtivar(chatId, text, from) {
+  const nome = String(text || '').replace(/^\/ativar(@\S+)?\s*/i, '').trim() || null;
+  let d;
+  try {
+    d = await callRpc('bot_estoque_ativar', { p_token: BOT_SYNC_TOKEN, p_meta: { chat_id: String(chatId), ...metaUsuario(from) }, p_nome: nome });
+  } catch (err) {
+    console.error('bot_estoque_ativar:', err.message);
+    await sendTelegram(chatId, '⚠️ Não consegui ativar agora. Tente de novo.');
+    return;
+  }
+  if (!d || !d.ok) { await sendTelegram(chatId, `⚠️ ${escapeMd(String((d && d.erro) || 'Não consegui ativar.'))}`); return; }
+  if (d.ja_ativo) { await sendTelegram(chatId, `✅ O estoque do *${escapeMd(String(d.ativo))}* já é o ativo.`); return; }
+  await estadoEstoque(true);
+  const texto = textoAtivado(d);
+  const destinos = new Set([String(chatId), ...(Array.isArray(d.grupos) ? d.grupos.map(String) : [])]);
+  for (const id of destinos) {
+    try { for (const p of splitMessage(texto)) await sendTelegram(id, p); }
+    catch (err) { console.error(`aviso de estoque ativo em ${id}:`, err.message); }
+  }
+}
+
+// /meia — os dois trabalharam na mesma venda: o estoque sai de quem deu a
+// baixa e a comissão é dividida meio a meio. Vale para a última baixa do grupo
+// (todas as linhas da mensagem). `/meia desfazer` tira a marca.
+async function handleMeia(chatId, text, from) {
+  const desfazer = /^\/meia(@\S+)?\s+(desfaz|desfazer|tirar|cancela|cancelar|nao|não)\b/i.test(String(text || ''));
+  let d;
+  try {
+    d = await callRpc('bot_meia', { p_token: BOT_SYNC_TOKEN, p_meta: { chat_id: String(chatId), ...metaUsuario(from) }, p_desfazer: desfazer });
+  } catch (err) {
+    console.error('bot_meia:', err.message);
+    await sendTelegram(chatId, '⚠️ Não consegui marcar a meia comissão. Tente de novo.');
+    return;
+  }
+  if (!d || !d.ok) { await sendTelegram(chatId, `⚠️ ${escapeMd(String((d && d.erro) || 'Não consegui marcar.'))}`); return; }
+  const itens = escapeMd(String(d.itens || ''));
+  if (d.desfeito) {
+    await sendTelegram(chatId, d.estava_marcada
+      ? `↩️ Meia comissão desfeita: ${itens} (${escapeMd(String(d.quando))}). A comissão volta inteira para ${escapeMd(String(d.dono))}.`
+      : `ℹ️ A última venda (${itens}) não estava como meia comissão.`);
+    return;
+  }
+  await sendTelegram(chatId, d.ja_marcada
+    ? `🤝 _Já estava como meia comissão:_ ${itens}`
+    : `🤝 *Meia comissão:* ${itens} (${escapeMd(String(d.quando))})\nMetade para ${escapeMd(String(d.dono))}, metade para ${escapeMd(String(d.outro))}. O estoque saiu de ${escapeMd(String(d.dono))}.\n_Errou? Mande_ \`/meia desfazer\``);
+}
+
+// Conta o uso de cada comando (para saber o que ninguém usa). Nunca atrapalha.
+function registrarUso(chave, chat) {
+  if (!chave || chave === 'mensagem' || chave === 'webhook') return;
+  contextoErro.run(null, () => callRpc('bot_uso_registrar', { p_token: BOT_SYNC_TOKEN, p_chave: String(chave), p_chat: chat != null ? String(chat) : null }))
+    .catch(() => {});
+}
+
 async function palavrasDespesa() {
   const csv = await lerConfig('bot_despesa_palavras');
   const doBanco = csv.split(',').map(x => x.trim().toUpperCase()).filter(Boolean);
@@ -287,6 +514,7 @@ async function palavrasDespesa() {
 // config, lista de fornecedor pendente, última marcação de atacado) vaza de um
 // caso pro outro e faz teste passar — ou falhar — pelo motivo errado.
 function _resetEstadoTeste() {
+  _estadoEstoque = null; _estadoEstoqueEm = 0; perguntasEstoque.clear(); gruposRecusados.clear();
   cacheConfig.clear();
   fornecedorPendente.clear();
   correcaoListada.clear();
@@ -503,7 +731,7 @@ function mapResultado(r, opFallback) {
   return { ok: false, op: opFallback, msg: `Não processado: "${input}" (${status || 'sem status'})` };
 }
 
-async function handleMovimentos(chatId, lines, messageId, forcarAtacado, msgComprovante, from) {
+async function handleMovimentos(chatId, lines, messageId, forcarAtacado, msgComprovante, from, opts = {}) {
   const parsed = lines.map(parseMovimentoLine).filter(Boolean);
   if (!parsed.length) return;
 
@@ -520,7 +748,12 @@ async function handleMovimentos(chatId, lines, messageId, forcarAtacado, msgComp
   // vê os avisos sem número.
   let comp = null;
   let avisoComp = null;
-  if (msgComprovante) {
+  if (opts.compPronto) {
+    // Resposta à pergunta "de qual estoque?": o comprovante já foi lido e
+    // registrado na primeira vez; ler de novo acusaria comprovante repetido.
+    comp = opts.compPronto.comp;
+    avisoComp = opts.compPronto.avisoComp;
+  } else if (msgComprovante) {
     try {
       comp = await registrarComprovante(chatId, msgComprovante);
     } catch (err) {
@@ -558,6 +791,7 @@ async function handleMovimentos(chatId, lines, messageId, forcarAtacado, msgComp
   // `vendedor`: nome de quem deu a baixa, null = Telegram não ligado a ninguém
   // (/sou). undefined = a resposta não trouxe o campo, e aí não se diz nada.
   let vendedor;
+  let dataEstoque = null;
   if (items.length) {
     const data = await callRpc('bot_movimentar_estoque', {
       p_token: BOT_SYNC_TOKEN,
@@ -565,10 +799,28 @@ async function handleMovimentos(chatId, lines, messageId, forcarAtacado, msgComp
       // `atacado` aqui é só procedência: a marca que a bot_comissao lê é a
       // palavra no `notes`, gravada pela bot_marcar_atacado logo abaixo.
       // user_id/nome/username: é por eles que o banco grava QUEM vendeu.
-      p_meta: { chat_id: chatId, message_id: messageId, atacado: pediuAtacado || undefined, ...metaUsuario(from) },
+      p_meta: { chat_id: chatId, message_id: messageId, atacado: pediuAtacado || undefined, estoque: opts.estoque || undefined, ...metaUsuario(from) },
     });
+    // Estoque dividido: grupo antigo só para consulta.
+    if (data && data.grupo_antigo) {
+      await sendTelegram(chatId, AVISO_GRUPO_ANTIGO + (comp ? '\n_O comprovante desta mensagem ficou registrado._' : ''));
+      return;
+    }
+    // Estoque dividido: o banco não sabe de qual estoque é (veio de fora dos
+    // grupos "Comprovantes"). Pergunta e espera a resposta; nada foi lançado.
+    if (data && data.precisa_estoque) {
+      const tentativas = (opts.tentativas || 0) + 1;
+      if (tentativas > 2) {
+        await sendTelegram(chatId, '⚠️ Não entendi de qual estoque é. *Nada foi lançado.* Mande de novo.' + (comp ? '\n_O comprovante ficou registrado._' : ''));
+        return;
+      }
+      guardarPerguntaEstoque(chatId, from, { lines, messageId, forcarAtacado, msgComprovante, from, tentativas, compPronto: (comp || avisoComp) ? { comp, avisoComp } : null });
+      await sendTelegram(chatId, textoPerguntaEstoque(await estadoEstoque(), tentativas > 1));
+      return;
+    }
     resultados = (data && data.resultados) || [];
     if (data && 'vendedor' in data) vendedor = data.vendedor;
+    if (data && data.estoque) dataEstoque = data.estoque;
   }
 
   const results = [];
@@ -594,6 +846,7 @@ async function handleMovimentos(chatId, lines, messageId, forcarAtacado, msgComp
   if (aMarcar.length) linhasMsg.push(...(await marcarVendasAtacado(chatId, aMarcar, from)));
 
   // De quem é a venda: só quando alguma baixa entrou (entrada não é venda).
+  if (dataEstoque && results.some(r => r.ok)) linhasMsg.push(`📦 Estoque: ${escapeMd(String(dataEstoque))}`);
   if (results.some(r => r.ok && r.op === 'baixa') && vendedor !== undefined) {
     linhasMsg.push(vendedor
       ? `👤 Venda de: ${escapeMd(String(vendedor))}`
@@ -743,11 +996,11 @@ function linhaAcompanhamentos(grupos) {
   return `🍬 Acompanhamentos: ${itens} (total ${total})`;
 }
 
-async function handleEstoque(chatId, text) {
-  const arg = (text || '').trim().split(/\s+/)[1];
-  const detalhado = arg && /^detalhad|^detalhe/i.test(arg);
+async function handleEstoque(chatId, text, estoqueNome) {
+  const detalhado = /(^|\s)(detalhad\S*|detalhe\S*)/i.test((text || '').trim().split(/\s+/).slice(1).join(' '));
+  const de = estoqueNome ? ` — ${escapeMd(String(estoqueNome))}` : '';
 
-  const produtos = await readEstoque();
+  const produtos = await readEstoque(estoqueNome);
   if (!produtos.length) { await sendTelegram(chatId, '📦 Estoque vazio.'); return; }
 
   const palavras = await palavrasNaoPods();
@@ -757,7 +1010,7 @@ async function handleEstoque(chatId, text) {
   const totalPods = pods.reduce((s, g) => s + g.total, 0);
 
   if (!detalhado) {
-    const linhas = ['📦 *Estoque atual* (por modelo)', ''];
+    const linhas = [`📦 *Estoque atual${de}* (por modelo)`, ''];
     for (const g of pods) {
       const ico = g.total <= 0 ? '🔴' : g.total <= 5 ? '🟡' : '🟢';
       linhas.push(`${ico} *${escapeMd(g.modelo)}*: ${g.total}`);
@@ -770,7 +1023,7 @@ async function handleEstoque(chatId, text) {
     return;
   }
 
-  const blocos = [`📦 *Estoque detalhado* · ${totalPods} pods`, ...pods.map(g => blocoModeloDetalhado(g.modelo, g.sabores))];
+  const blocos = [`📦 *Estoque detalhado${de}* · ${totalPods} pods`, ...pods.map(g => blocoModeloDetalhado(g.modelo, g.sabores))];
   if (acomp.length) {
     const totalAcomp = acomp.reduce((s, g) => s + g.total, 0);
     blocos.push(`🍬 *Acompanhamentos* · ${totalAcomp} un`);
@@ -779,18 +1032,18 @@ async function handleEstoque(chatId, text) {
   for (const parte of dividirBlocos(blocos)) await sendTelegram(chatId, parte);
 }
 
-async function handleZerados(chatId) {
-  const produtos = (await readEstoque()).filter(p => p.qtd <= 0);
+async function handleZerados(chatId, estoqueNome) {
+  const produtos = (await readEstoque(estoqueNome)).filter(p => p.qtd <= 0);
   if (!produtos.length) { await sendTelegram(chatId, '🟢 Nenhum produto zerado.'); return; }
-  const linhas = ['🔴 *Produtos zerados*', ''];
+  const linhas = [`🔴 *Produtos zerados${estoqueNome ? ` — ${escapeMd(String(estoqueNome))}` : ''}*`, ''];
   for (const p of produtos) linhas.push(`• ${p.modelo} – ${p.sabor}`);
   await sendTelegram(chatId, linhas.join('\n'));
 }
 
-async function handleBaixo(chatId) {
-  const produtos = (await readEstoque()).filter(p => p.qtd === 1);
+async function handleBaixo(chatId, estoqueNome) {
+  const produtos = (await readEstoque(estoqueNome)).filter(p => p.qtd === 1);
   if (!produtos.length) { await sendTelegram(chatId, '🟢 Nenhum produto com estoque baixo.'); return; }
-  const linhas = ['🟡 *Estoque baixo (=1)*', ''];
+  const linhas = [`🟡 *Estoque baixo (=1)${estoqueNome ? ` — ${escapeMd(String(estoqueNome))}` : ''}*`, ''];
   for (const p of produtos) linhas.push(`• ${p.modelo} – ${p.sabor}`);
   await sendTelegram(chatId, linhas.join('\n'));
 }
@@ -1039,7 +1292,7 @@ async function textoComissao(from, chatId) {
   const pods = d.restrito ? [] : await dadosPodDoMes();
   // Grupo de VENDAS é lido por todos: valor por vendedor não sai lá (mesma
   // regra do fechamento). O detalhe fica pro privado/faturamento.
-  if (String(chatId) === VENDAS_CHAT_ID && !d.pessoal && Array.isArray(d.vendedores)) return formatComissao(d, undefined, pods);
+  if ((await ehChatDeVendas(chatId)) && !d.pessoal && Array.isArray(d.vendedores)) return formatComissao(d, undefined, pods);
   return formatComissaoPorQuem(d, pods);
 }
 
@@ -1528,12 +1781,12 @@ async function handleRefazerFechamento(chatId, text, from) {
   const pods = await dadosPodDoMes(data);
   // O grupo de vendas recebe o mesmo formato do fechamento automático: só o
   // time. O detalhe por vendedor e o acerto vão só pra quem pediu.
-  await sendTelegram(VENDAS_CHAT_ID, montarFechamentoTime(d, {
+  await sendVendas(montarFechamentoTime(d, {
     titulo,
     pods,
     rodape: `_Novo corte: fim do dia ${dia}/${mes} (2h59 da madrugada seguinte). Substitui o fechamento anterior._`,
   }));
-  if (String(chatId) !== VENDAS_CHAT_ID) {
+  if (!(await ehChatDeVendas(chatId))) {
     const detalhe = montarFechamentoSocio(d, await dadosRegistrosRod(data), await dadosRegistrosRod(data, 'dinheiro'), { titulo, pods });
     await sendTelegram(chatId, `${detalhe}\n\n✅ Correção (só o time) publicada no grupo de vendas.`);
   }
@@ -2037,7 +2290,7 @@ async function handleRelatorioSemanal(chatId) {
 }
 
 async function enviarRelatorioSemanal() {
-  await sendTelegram(VENDAS_CHAT_ID, await textoRelatorioSemanal());
+  await sendVendas(await textoRelatorioSemanal());
 }
 
 // ---------------------------------------------------------------------------
@@ -3778,7 +4031,7 @@ let lembreteChipsEnviado = '';
 async function destinosLembrete() {
   const ids = [
     ADMIN_USER_ID,
-    VENDAS_CHAT_ID,
+    ...(await gruposVendas()),
     REPOSICAO_CHAT_ID,
     await chatPedidos(),
     await chatFaturamento(),
@@ -5045,6 +5298,7 @@ const AJUDA = '👋 *Bot de Estoque – 015 Pods*\n\n📦 */estoque* — Pods po
 async function grupoDoChat(chat) {
   const k = String(chat.id);
   if (k === VENDAS_CHAT_ID) return 'vendas';
+  if ((await estadoEstoque()).estoques.some(e => e.chat_id && String(e.chat_id) === k)) return 'vendas';
   if (k === REPOSICAO_CHAT_ID) return 'reposicao';
   const [ped, fat, trad, atu, e2] = await Promise.all([chatPedidos(), chatFaturamento(), chatTraducao(), chatAtualizacoes(), lerConfig(CONFIG_GRUPO_ESTOQUE2)]);
   if (ped && k === String(ped)) return 'pedidos';
@@ -5117,7 +5371,7 @@ async function enviarResumoVendas(dia = ontemISO()) {
   // O caixa do dia NÃO vem aqui: dinheiro da loja é do grupo de faturamento,
   // que recebe o resumo dele no mesmo horário (enviarFaturamentoDiario).
   linhas.push('', await textoComissaoRelatorio(dia));
-  await sendTelegram(VENDAS_CHAT_ID, linhas.join('\n'));
+  await sendVendas(linhas.join('\n'));
 }
 
 // Fechamento diário às 3h, quando o dia da loja vira. Pede os números do dia
@@ -5171,7 +5425,7 @@ cron.schedule(CRON_RELATORIO_SEMANAL, async () => {
 const LEMBRETE_SEMANAL = '📸 *FECHAMENTO SEMANAL – 015 PODS*\nÉ terça-feira! Hora de atualizar as fotos do estoque.\n\nPor favor, envie a foto de cada modelo em estoque e depois mande /estoque para conferir a lista.';
 
 cron.schedule('0 10 * * 2', async () => {
-  try { await sendTelegram(VENDAS_CHAT_ID, LEMBRETE_SEMANAL); }
+  try { await sendVendas(LEMBRETE_SEMANAL); }
   catch (err) { console.error('Erro no lembrete semanal:', err); }
 }, { timezone: 'America/Sao_Paulo' });
 
@@ -5852,14 +6106,15 @@ async function processarWebhook(req) {
       const t = (msg.text || msg.caption || '').trim();
       const k = String(msg.chat && msg.chat.id);
       const e2 = (await lerConfig(CONFIG_GRUPO_ESTOQUE2)).trim();
-      if ((k === VENDAS_CHAT_ID || k === REPOSICAO_CHAT_ID || (e2 && k === e2)) && /^[-+/]/.test(t)) {
+      const deVendedor = (await estadoEstoque()).estoques.some(e => e.chat_id && String(e.chat_id) === k);
+      if ((k === VENDAS_CHAT_ID || k === REPOSICAO_CHAT_ID || deVendedor || (e2 && k === e2)) && /^[-+/]/.test(t)) {
         await sendTelegram(msg.chat.id, '✏️ Editar a mensagem não muda nada no sistema. Se lançou errado, use `/correção` e lance de novo numa mensagem nova.');
       }
       return;
     }
 
     const chatId = msg.chat.id;
-    const text = (msg.text || msg.caption || '').trim();
+    let text = (msg.text || msg.caption || '').trim();
     // O `if (!text) return` desceu pra depois do gate: comprovante chega SEM
     // legenda, e parar aqui era ignorar a foto inteira.
     const cmd = text ? text.split(/\s+/)[0].toLowerCase().split('@')[0] : '';
@@ -5867,11 +6122,11 @@ async function processarWebhook(req) {
     const chatKey = String(chatId);
     const fromId = msg.from && msg.from.id;
     const ctxErro = contextoErro.getStore();
-    if (ctxErro) { ctxErro.chat = chatKey; ctxErro.chave = chaveDaMensagem(text, cmd, { arquivo: !!arquivoComprovante(msg) }); }
+    if (ctxErro) { ctxErro.chat = chatKey; ctxErro.user = fromId; ctxErro.chave = chaveDaMensagem(text, cmd, { arquivo: !!arquivoComprovante(msg) }); }
 
     // /comandos (e /ajuda): em qualquer grupo do bot, a lista do que vale ali.
     if (cmd === '/comandos' || cmd === '/ajuda' || cmd === '/start') {
-      if (body.message) await handleComandos(chatId, text, msg);
+      if (body.message) { registrarUso('/comandos', chatKey); await handleComandos(chatId, text, msg); }
       return;
     }
 
@@ -5902,6 +6157,24 @@ async function processarWebhook(req) {
       if (ehDono(fromId)) { await handleSetGrupoFaturamento(chatId, text, msg.from); return; }
       return;
     }
+    // /setgrupoestoque Gabriel — liga ESTE grupo ao estoque de um vendedor
+    // (reserva: o normal é o bot ligar sozinho pelo nome "Comprovantes <nome>").
+    if (cmd === '/setgrupoestoque') {
+      if (ehDono(fromId) && msg.chat.type !== 'private') {
+        const nomeEst = text.replace(/^\/setgrupoestoque(@\S+)?\s*/i, '').trim();
+        let r = null;
+        try {
+          r = await callRpc('bot_estoque_grupo', { p_token: BOT_SYNC_TOKEN, p_chat_id: chatKey, p_titulo: msg.chat.title || '', p_nome: nomeEst || '?', p_meta: metaUsuario(msg.from) });
+        } catch (err) { console.error('bot_estoque_grupo:', err.message); }
+        if (r && r.ok) {
+          const est = await estadoEstoque(true);
+          await sendTelegram(chatId, textoGrupoLigado(r.nome, est.dividido));
+        } else {
+          await sendTelegram(chatId, `⚠️ ${escapeMd(String((r && r.erro) || 'Não consegui ligar o grupo.'))}\nUse: \`/setgrupoestoque Rodrigo\` ou \`/setgrupoestoque Gabriel\``);
+        }
+      }
+      return;
+    }
     if (cmd === '/setgrupotraducao') {
       if (ehDono(fromId)) { await handleSetGrupoTraducao(chatId, text, msg.from); return; }
       return;
@@ -5927,7 +6200,7 @@ async function processarWebhook(req) {
     const pedidosId = await chatPedidos();
     const faturamentoId = await chatFaturamento();
     const traducaoId = await chatTraducao();
-    const isVendas = chatKey === VENDAS_CHAT_ID;
+    const isVendasAntigo = chatKey === VENDAS_CHAT_ID;
     const isReposicao = chatKey === REPOSICAO_CHAT_ID;
     const isPrivadoLucas =
       msg.chat.type === 'private' && String(msg.from && msg.from.id) === LUCAS_USER_ID;
@@ -5937,12 +6210,45 @@ async function processarWebhook(req) {
     const conhecidos = [VENDAS_CHAT_ID, REPOSICAO_CHAT_ID, pedidosId, faturamentoId, traducaoId, await chatAtualizacoes()]
       .filter(Boolean).map(String);
     const isEstoque2 = !isPrivadoLucas && await ehGrupoEstoque2(msg.chat, conhecidos);
-    if (!isVendas && !isReposicao && !isPrivadoLucas && !isPedidos && !isFaturamento && !isTraducao && !isEstoque2) return;
+    // Estoque dividido: o grupo "Comprovantes <nome>" é o grupo de vendas
+    // daquele vendedor. Com a chave desligada, vendas continua sendo o grupo
+    // antigo e os grupos novos só esperam; ligada, o antigo fica para consulta.
+    const grupoVend = (isPrivadoLucas || isEstoque2 || isVendasAntigo || isReposicao || isPedidos || isFaturamento || isTraducao)
+      ? null : await vendedorDoGrupo(msg.chat, conhecidos);
+    const estE = await estadoEstoque();
+    const isVendas = estE.dividido ? !!grupoVend : isVendasAntigo;
+    const antigoSoConsulta = estE.dividido && isVendasAntigo;
+    const grupoEmEspera = !estE.dividido && !!grupoVend;
+    const isVendasCmd = isVendas || antigoSoConsulta;
+    if (!isVendas && !isVendasAntigo && !grupoVend && !isReposicao && !isPrivadoLucas && !isPedidos && !isFaturamento && !isTraducao && !isEstoque2) return;
     if (ctxErro) ctxErro.chave = chaveDaMensagem(text, cmd, { arquivo: !!arquivoComprovante(msg), reposicao: isReposicao, traducao: isTraducao, estoque2: isEstoque2 });
+    registrarUso(ctxErro ? ctxErro.chave : null, chatKey);
 
     // Grupo do Estoque 2: só mexe no Estoque 2 (nunca na loja, nunca venda).
     if (isEstoque2) {
       if (text) await handleGrupoEstoque2(chatId, text, cmd, msg);
+      return;
+    }
+
+    // Grupo novo antes da virada / grupo antigo depois dela: nada de baixa,
+    // entrada nem comprovante. Comando (/) segue; conversa fica quieta.
+    if ((grupoEmEspera || antigoSoConsulta) && !cmd.startsWith('/')) {
+      const ehMovimento = !!text && text.split('\n').some(l => /^\s*[-+]\s*\S/.test(l));
+      if (arquivoComprovante(msg) || ehMovimento) {
+        await sendTelegram(chatId, grupoEmEspera ? AVISO_GRUPO_EM_ESPERA : AVISO_GRUPO_ANTIGO);
+      }
+      return;
+    }
+
+    // Resposta à pergunta "De qual estoque é?": mensagem curta, sem número,
+    // de quem foi perguntado. O banco entende o nome do jeito que vier.
+    const pendEst = perguntaEstoquePendente(chatKey, fromId);
+    if (pendEst && text && !cmd.startsWith('/') && !/^[-+]/.test(text) && !/\d/.test(text)
+        && text.split(/\s+/).length <= 6 && !arquivoComprovante(msg)) {
+      perguntasEstoque.delete(`${chatKey}:${fromId}`);
+      if (ctxErro) ctxErro.estoque = text;
+      await handleMovimentos(chatId, pendEst.lines, pendEst.messageId, pendEst.forcarAtacado, pendEst.msgComprovante, pendEst.from,
+        { estoque: text, compPronto: pendEst.compPronto, tentativas: pendEst.tentativas });
       return;
     }
 
@@ -6011,6 +6317,18 @@ async function processarWebhook(req) {
       return;
     }
 
+    // Entrada com o nome do estoque em cima da lista ("Gabriel" e os itens
+    // embaixo): a linha do nome sai do texto e diz ao banco onde entra.
+    let estoqueCabecalho = null;
+    if ((isReposicao || isPrivadoLucas) && !cmd.startsWith('/') && text.includes('\n')) {
+      const [l1, ...resto] = text.split('\n');
+      if (ehLinhaDeEstoque(l1, estE) && resto.join('').trim()) {
+        estoqueCabecalho = estoqueDoTexto(l1, estE);
+        text = resto.join('\n').trim();
+        if (ctxErro) ctxErro.estoque = estoqueCabecalho;
+      }
+    }
+
     // "/atacado" (ou "atacado") numa linha própria é CABEÇALHO, não comando,
     // quando a mensagem traz itens embaixo. Era exatamente este o bug: o
     // comando vencia, as linhas de baixa sumiam SEM AVISO e o bot ainda ia
@@ -6065,7 +6383,7 @@ async function processarWebhook(req) {
 
       const permitidas = isVendas ? baixas : isReposicao ? entradas : [...baixas, ...entradas];
       if (permitidas.length) {
-        await handleMovimentos(chatId, permitidas, msg.message_id, controleAtacado, msgComprovante, msg.from);
+        await handleMovimentos(chatId, permitidas, msg.message_id, controleAtacado, msgComprovante, msg.from, { estoque: estoqueCabecalho });
       } else if (msgComprovante) {
         // Nenhuma linha passou (regra de grupo, formato), mas a foto está aqui:
         // o comprovante não pode ser descartado junto.
@@ -6111,7 +6429,7 @@ async function processarWebhook(req) {
         .split('\n')
         .map(parseLinhaReposicaoSemPrefixo)
         .filter(Boolean);
-      if (sintetizadas.length) await handleMovimentos(chatId, sintetizadas, msg.message_id, null, null, msg.from);
+      if (sintetizadas.length) await handleMovimentos(chatId, sintetizadas, msg.message_id, null, null, msg.from, { estoque: estoqueCabecalho });
       return;
     }
 
@@ -6124,9 +6442,23 @@ async function processarWebhook(req) {
       if (body.message) await handleLevar(chatId, text, msg.from);
       return;
     }
-    if (cmd === '/estoque') { await handleEstoque(chatId, text); return; }
-    if (cmd === '/zerados') { await handleZerados(chatId); return; }
-    if (cmd === '/baixo') { await handleBaixo(chatId); return; }
+    // Estoque dividido: no grupo de um vendedor, mostra o estoque dele; com o
+    // nome (`/estoque gabriel`) mostra o daquele; `/estoque total` soma os dois.
+    const argsCmd = text.replace(/^\/\S+\s*/, '');
+    const estoqueConsulta = estE.dividido && !/\btotal\b/i.test(argsCmd)
+      ? (estoqueDoTexto(argsCmd, estE) || grupoVend || null) : null;
+    if (cmd === '/estoque') { await handleEstoque(chatId, text, estoqueConsulta); return; }
+    if (cmd === '/zerados') { await handleZerados(chatId, estoqueConsulta); return; }
+    if (cmd === '/baixo') { await handleBaixo(chatId, estoqueConsulta); return; }
+    if (cmd === '/ativar') { await handleAtivar(chatId, text, msg.from); return; }
+    if (cmd === '/meia') {
+      if (!isVendasCmd && !isPrivadoLucas) {
+        await sendTelegram(chatId, '🤝 O /meia é no grupo de VENDAS, logo depois da baixa.');
+        return;
+      }
+      await handleMeia(chatId, text, msg.from);
+      return;
+    }
     // "/relatorio mes" é faturamento, não estoque — e por isso respeita o
     // grupo restrito em vez de responder onde o /relatorio normal responde.
     if (cmd === '/relatorio' && /^mes|^mês/i.test((text.split(/\s+/)[1] || ''))) {
@@ -6167,7 +6499,7 @@ async function processarWebhook(req) {
       return;
     }
     if (cmd === '/poddomes') {
-      if (!isVendas && !isPrivadoLucas) {
+      if (!isVendasCmd && !isPrivadoLucas) {
         await sendTelegram(chatId, '🎁 O /poddomes é no grupo de VENDAS.');
         return;
       }
@@ -6175,7 +6507,7 @@ async function processarWebhook(req) {
       return;
     }
     if (cmd === '/poddomes_desfazer') {
-      if (!isVendas && !isPrivadoLucas && !isFaturamento) {
+      if (!isVendasCmd && !isPrivadoLucas && !isFaturamento) {
         await sendTelegram(chatId, '🎁 O /poddomes\\_desfazer é no grupo de VENDAS ou de FATURAMENTO.');
         return;
       }
@@ -6183,7 +6515,7 @@ async function processarWebhook(req) {
       return;
     }
     if (cmd === '/stories') {
-      if (!isVendas && msg.chat.type !== 'private') {
+      if (!isVendasCmd && msg.chat.type !== 'private') {
         await sendTelegram(chatId, '📸 O /stories é no grupo de VENDAS (ou no privado com o bot).');
         return;
       }
@@ -6191,7 +6523,7 @@ async function processarWebhook(req) {
       return;
     }
     if (ehComandoCorrecao(cmd)) {
-      if (!isVendas && !isPrivadoLucas) {
+      if (!isVendasCmd && !isPrivadoLucas) {
         await sendTelegram(chatId, '🛠️ O /correção é no grupo de VENDAS.');
         return;
       }
@@ -6199,7 +6531,7 @@ async function processarWebhook(req) {
       return;
     }
     if (cmd === '/troca') {
-      if (!isVendas && !isReposicao) {
+      if (!isVendasCmd && !isReposicao) {
         await sendTelegram(chatId, '↩️ O /troca é no grupo de VENDAS ou de REPOSIÇÃO.');
         return;
       }
@@ -6207,7 +6539,7 @@ async function processarWebhook(req) {
       return;
     }
     if (cmd === '/consignado') {
-      if (!isVendas && !isReposicao) {
+      if (!isVendasCmd && !isReposicao) {
         await sendTelegram(chatId, '📦 O /consignado é no grupo de VENDAS ou de REPOSIÇÃO.');
         return;
       }
@@ -6315,6 +6647,9 @@ if (require.main === module) {
 }
 
 module.exports = {
+  estoqueDoTexto,
+  ehLinhaDeEstoque,
+  textoAtivado,
   semToken,
   splitMessage,
   // Teste: esperas curtas entre as tentativas de envio.
