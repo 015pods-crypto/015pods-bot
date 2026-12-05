@@ -4771,6 +4771,48 @@ teste('/ativar Rodrigo pelo Gabriel: avisa nos dois grupos quem ativou e a hora,
   }
 });
 
+
+const MANUAL_COLADO = ['COMO USAR O BOT', 'Venda', '-1 Ignite 5500 Grape Ice', 'Dinheiro em mãos', '+100 DINHEIRO', 'Entrega ou Uber', '+25 ENTREGA',
+  'Tirar do estoque sem ser venda', '/consignado 2 Ignite V50 Grape', 'Pod do mês', '/poddomes Ignite V55 Grape Ice', 'Mercadoria que chegou', '+5 Ignite 5500 Grape Ice'].join('\n');
+
+teste('proteção: manual colado no grupo do vendedor não grava nada', async (ctx) => {
+  estadoDividido(true);
+  for (const g of [GRUPO_GABRIEL, GRUPO_RODRIGO]) {
+    const antes = chamadas.length;
+    const [r] = await mandar(ctx.webhook, update(MANUAL_COLADO, { chat: g }));
+    assert.ok(r.text.includes('parece um texto com vários exemplos') && r.text.includes('Não gravei nada'), r.text);
+    const gravou = chamadas.slice(antes).filter(c => ['bot_movimentar_estoque', 'bot_registrar_despesa', 'bot_despesa_registrar', 'bot_registro_rod', 'bot_consignado', 'bot_pod_do_mes'].includes(c.fn) || /despesa|dinheiro|moviment|consign|pod_do_mes/i.test(c.fn));
+    assert.deepStrictEqual(gravou.map(c => c.fn), [], 'nada pode ser gravado');
+  }
+  // venda + entrada de produto na mesma mensagem, e venda com comando no meio
+  const [a] = await mandar(ctx.webhook, update('-1 Ignite 5500 Grape Ice\n+5 Ignite 5500 Grape Ice', { chat: GRUPO_GABRIEL }));
+  assert.ok(a.text.includes('Não gravei nada'), a.text);
+  const [b] = await mandar(ctx.webhook, update('-1 Ignite 5500 Grape Ice\n/poddomes Ignite V55 Grape Ice', { chat: GRUPO_GABRIEL }));
+  assert.ok(b.text.includes('Não gravei nada'), b.text);
+});
+
+teste('proteção: venda normal de várias linhas, e venda com +DINHEIRO, continuam gravando', async (ctx) => {
+  estadoDividido(true);
+  const f = ctx.mod.pareceTextoDeExemplos;
+  assert.strictEqual(f(['-1 a', '-2 b', '-1 c'], ['-1 a', '-2 b', '-1 c'], []), false);
+  assert.strictEqual(f(['-1 a', '+100 DINHEIRO', '+25 ENTREGA'], ['-1 a'], [{}, {}]), false);
+  assert.strictEqual(f(['+100 DINHEIRO'], [], [{}]), false);
+  assert.strictEqual(f(['-1 a', '+5 b'], ['-1 a', '+5 b'], []), true);
+  respostas.bot_movimentar_estoque = { status: 200, body: { resultados: [
+    { status: 'ok', op: 'baixa', model: 'Ignite 5500', flavor: 'Grape Ice', qty: 1, new_qty: 4, sale_id: 's1' },
+    { status: 'ok', op: 'baixa', model: 'Ignite 5500', flavor: 'Menthol', qty: 2, new_qty: 3, sale_id: 's2' }] } };
+  const antes = chamadas.length;
+  await mandar(ctx.webhook, update('-1 Ignite 5500 Grape Ice\n-2 Ignite 5500 Menthol', { chat: GRUPO_GABRIEL }));
+  const mov = chamadas.slice(antes).filter(c => c.fn === 'bot_movimentar_estoque');
+  assert.strictEqual(mov.length, 1);
+  assert.strictEqual(mov[0].body.p_items.length, 2);
+  assert.ok(!enviadas.some(m => /parece um texto com vários exemplos/.test(m.text || '')), 'venda normal não é barrada');
+  const antes2 = chamadas.length;
+  await mandar(ctx.webhook, update('-1 Ignite 5500 Grape Ice\n+100 DINHEIRO', { chat: GRUPO_GABRIEL }));
+  assert.strictEqual(chamadas.slice(antes2).filter(c => c.fn === 'bot_movimentar_estoque').length, 1, 'venda com dinheiro junto continua');
+  assert.ok(!enviadas.some(m => /parece um texto com vários exemplos/.test(m.text || '')));
+});
+
 async function main() {
   const falsos = await subirFalsos();
 

@@ -97,6 +97,16 @@ function comandoDesligado(cmd, text) {
 }
 const textoDesligado = (c) => `🚫 \`${c}\` foi desligado. Mande /comandos para ver o que vale neste grupo.`;
 
+const AVISO_TEXTO_EXEMPLOS = '🛑 Essa mensagem parece um texto com vários exemplos, não um lançamento. Não gravei nada. Se for venda de verdade, mande só as linhas da venda.';
+function pareceTextoDeExemplos(todasLinhas, linhasEstoque, registros) {
+  const baixas = linhasEstoque.filter(l => l.startsWith('-')).length;
+  const entradas = linhasEstoque.filter(l => l.startsWith('+')).length;
+  const comandoNoMeio = (todasLinhas || []).some(l => /^\/[a-zçã_]/i.test(String(l).trim()));
+  const lancamentos = baixas + entradas + (registros || []).length;
+  if (entradas && (baixas || (registros || []).length)) return true;
+  return comandoNoMeio && lancamentos > 0;
+}
+
 // Estoque agora vive no Supabase. Toda leitura/escrita passa por RPCs:
 //   bot_ler_estoque       -> leitura (comandos /estoque, /zerados, etc.)
 //   bot_movimentar_estoque -> baixa/entrada (mensagens - / +)
@@ -6550,6 +6560,15 @@ async function processarWebhook(req) {
         const d = parseRegistroRod(l, palavras);
         if (d) registros.push(d); else linhas.push(l);
       }
+      // PROTEÇÃO (05/12/2026): um texto com vários exemplos colado no grupo do
+      // vendedor (o manual, por exemplo) não pode virar lançamento. Sinais: linha
+      // de entrada de produto ("+5 ...") junto de venda ou dinheiro, ou linha de
+      // comando ("/consignado ...") no meio das linhas. Venda com "+DINHEIRO" ou
+      // "+ENTREGA" na mesma mensagem é uso normal e continua passando.
+      if (isVendas && pareceTextoDeExemplos(linhasSemControle, linhas, registros)) {
+        await sendTelegram(chatId, AVISO_TEXTO_EXEMPLOS);
+        return;
+      }
       const descontos = registros.filter(r => r.tipo === 'desconto');
       const doRod = registros.filter(r => r.tipo !== 'desconto');
       const metaReg = {
@@ -6842,6 +6861,7 @@ module.exports = {
   estoqueDoTexto,
   separarEstoqueDoLevar,
   comandoDesligado,
+  pareceTextoDeExemplos,
   ehLinhaDeEstoque,
   textoAtivado,
   semToken,
