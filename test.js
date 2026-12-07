@@ -96,7 +96,8 @@ async function subirFalsos() {
     let body = null;
     try { body = JSON.parse(raw); } catch (_) {}
     chamadasGemini.push({ url: req.url, body });
-    const r = respostaGemini || { status: 200, body: geminiJson({ valor: 150, confianca: 'alta' }) };
+    const bruta = typeof respostaGemini === 'function' ? respostaGemini() : respostaGemini;
+    const r = bruta || { status: 200, body: geminiJson({ valor: 150, confianca: 'alta' }) };
     res.writeHead(r.status, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(r.body));
   });
@@ -1825,6 +1826,7 @@ const REGISTRO_OK = {
   body: { ok: true, duplicado: false, total_dia: 450, qtd_dia: 3 },
 };
 const AVISO_DUPLICADO = '⚠️ Esse comprovante já foi registrado antes. Não dei baixa de novo.';
+const AVISO_REENVIE = '⚠️ Não consegui ler esse comprovante, reenvie a foto.';
 const AVISO_ILEGIVEL = '⚠️ Não consegui ler esse comprovante. Manda de novo, com a foto mais nítida.';
 
 const noChat = (id) => enviadas.filter(e => String(e.chat_id) === String(id));
@@ -1968,9 +1970,11 @@ teste('imagem que não é comprovante: só o aviso de "não consegui ler"', asyn
 teste('falha da API do Gemini não quebra o bot: pede pra reenviar', async (ctx) => {
   configComFaturamento();
   respostaGemini = { status: 429, body: { error: { message: 'quota exceeded' } } };
+  const antes = chamadasGemini.length;
   const [resp] = await mandar(ctx.webhook, updateArquivo());
   assert.strictEqual(chamadas.filter(c => c.fn === 'bot_comprovante_registrar').length, 0);
-  assert.strictEqual(resp.text, AVISO_ILEGIVEL);
+  assert.strictEqual(chamadasGemini.length - antes, 4, 'tenta 4 vezes antes de desistir');
+  assert.strictEqual(resp.text, AVISO_REENVIE);
 
   // E o bot segue vivo depois.
   respostaGemini = { status: 200, body: geminiJson({ valor: 150, confianca: 'alta' }) };
@@ -2118,7 +2122,21 @@ teste('falha ao ler a imagem NÃO impede a baixa', async (ctx) => {
     'a baixa tem que acontecer de qualquer jeito');
   assert.strictEqual(chamadas.filter(c => c.fn === 'bot_comprovante_registrar').length, 0);
   assert.ok(resp.text.includes('Baixa registrada'), resp.text);
-  assert.ok(resp.text.includes(AVISO_ILEGIVEL), resp.text);
+  assert.ok(resp.text.includes(AVISO_REENVIE), resp.text);
+});
+
+teste('leitor ocupado duas vezes e depois responde: o comprovante é registrado sem aviso', async (ctx) => {
+  configComFaturamento();
+  let n = 0;
+  respostaGemini = () => (++n <= 2
+    ? { status: 503, body: { error: { message: 'high demand' } } }
+    : { status: 200, body: geminiJson({ valor: 150, confianca: 'alta' }) });
+  respostas.bot_comprovante_registrar = REGISTRO_OK;
+  const [resp] = await mandar(ctx.webhook, updateArquivo());
+  assert.strictEqual(n, 3, 'duas falhas e a terceira lê');
+  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_comprovante_registrar').length, 1);
+  assert.ok(resp.text.includes('Valor: *R$ 150,00*'), resp.text);
+  assert.ok(!enviadas.some(m => String(m.text).includes('Não consegui ler')), 'nenhum aviso de erro');
 });
 
 // TRAVA: comprovante repetido com baixa na legenda não baixa NADA.
@@ -4847,6 +4865,7 @@ async function main() {
 
   const mod = require('./index.js');
   mod._esperasTelegramTeste([5, 5]);
+  mod._esperasComprovanteTeste([5, 5, 5]);
   const { app } = mod;
   const server = await new Promise(resolve => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));

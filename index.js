@@ -3361,9 +3361,42 @@ function parseJsonModelo(texto) {
   try { return JSON.parse(limpo); } catch (_) { return null; }
 }
 
-// Lê o comprovante. Nunca lança: erro vira null e o chamador pede o valor.
+// Falha de leitura que NÃO é culpa da foto (leitor ocupado, Telegram não
+// entregou o arquivo, rede): o bot tenta de novo sozinho, com estes intervalos.
+// Se nem assim der, avisa no grupo — nunca fica em silêncio.
+const ESPERAS_COMPROVANTE_MS = [2000, 5000, 10000];
+const FALHA_TECNICA = Symbol('falha técnica na leitura');
+
+// Roda `fn` até dar certo. `fn` devolve FALHA_TECNICA (ou lança) quando vale
+// tentar de novo. Só a ÚLTIMA falha vai pro registro de erros; as do meio ficam
+// no log comum, pra não encher o registro com o que se resolveu sozinho.
+async function tentarDeNovo(oque, fn) {
+  for (let tentativa = 0; ; tentativa++) {
+    const ultima = tentativa >= ESPERAS_COMPROVANTE_MS.length;
+    let motivo;
+    try {
+      const r = await fn((m) => { motivo = m; });
+      if (r !== FALHA_TECNICA) return r;
+    } catch (err) {
+      motivo = err.message;
+    }
+    if (ultima) {
+      console.error(`${oque}: ${motivo} (desisti depois de ${tentativa + 1} tentativas)`);
+      return FALHA_TECNICA;
+    }
+    console.log(`${oque}: ${semToken(String(motivo))} (tentativa ${tentativa + 1}; vou tentar de novo)`);
+    await new Promise(r => setTimeout(r, ESPERAS_COMPROVANTE_MS[tentativa]));
+  }
+}
+
+// Lê o comprovante. Nunca lança. null = leu e não achou valor (a foto é que não
+// serve); FALHA_TECNICA = o leitor não respondeu nem depois das tentativas.
 async function lerComprovante(buffer, mime) {
   if (!GEMINI_API_KEY) { console.error('comprovante: GEMINI_API_KEY não definida'); return null; }
+  return tentarDeNovo('gemini', (falhou) => lerComprovanteUmaVez(buffer, mime, falhou));
+}
+
+async function lerComprovanteUmaVez(buffer, mime, falhou) {
   try {
     const fetch = (await import('node-fetch')).default;
     const url = `${GEMINI_API_BASE}/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY}`;
@@ -3384,6 +3417,12 @@ async function lerComprovante(buffer, mime) {
     });
     if (!resp.ok) {
       const detalhe = await resp.text().catch(() => '');
+      // Ocupado (429/5xx) passa sozinho: vale tentar de novo. Os outros
+      // (chave errada, pedido recusado) não mudam na próxima tentativa.
+      if (resp.status === 429 || resp.status >= 500) {
+        falhou(`HTTP ${resp.status}: ${detalhe.slice(0, 300)}`);
+        return FALHA_TECNICA;
+      }
       console.error(`gemini HTTP ${resp.status}: ${detalhe.slice(0, 300)}`);
       return null;
     }
@@ -3392,8 +3431,8 @@ async function lerComprovante(buffer, mime) {
     if (!texto) { console.error('gemini: resposta sem texto', JSON.stringify(data).slice(0, 300)); return null; }
     return parseJsonModelo(texto);
   } catch (err) {
-    console.error('gemini:', err.message);
-    return null;
+    falhou(err.message);
+    return FALHA_TECNICA;
   }
 }
 
@@ -3424,13 +3463,12 @@ async function registrarComprovante(chatId, msg) {
     return { lido: false };
   }
 
-  let lido = null;
-  try {
-    const buffer = await baixarArquivoTelegram(arquivo.fileId);
-    lido = await lerComprovante(buffer, arquivo.mime);
-  } catch (err) {
-    console.error('comprovante:', err.message);
-  }
+  // Baixar do Telegram e ler: os dois tentam de novo sozinhos. Se mesmo assim
+  // não der, é falha técnica (não é a foto que está ruim) e o aviso é outro.
+  const buffer = await tentarDeNovo('comprovante', () => baixarArquivoTelegram(arquivo.fileId));
+  if (buffer === FALHA_TECNICA) return { lido: false, falhaTecnica: true };
+  const lido = await lerComprovante(buffer, arquivo.mime);
+  if (lido === FALHA_TECNICA) return { lido: false, falhaTecnica: true };
 
   const valor = valorConfiavel(lido);
   if (valor == null) {
@@ -3482,11 +3520,15 @@ async function registrarComprovante(chatId, msg) {
 // novo não acompanha faturamento. Só estes avisos, e só quando pedem ação.
 const AVISO_COMPROVANTE_DUPLICADO = '⚠️ Esse comprovante já foi registrado antes. Não dei baixa de novo.';
 const AVISO_COMPROVANTE_ILEGIVEL = '⚠️ Não consegui ler esse comprovante. Manda de novo, com a foto mais nítida.';
-const AVISO_COMPROVANTE_FALHOU = '⚠️ Não consegui registrar esse comprovante. Manda de novo em instantes.';
+// O leitor ou o Telegram falharam mesmo depois das tentativas: a foto pode
+// estar ótima, então o pedido é só reenviar.
+const AVISO_COMPROVANTE_REENVIE = '⚠️ Não consegui ler esse comprovante, reenvie a foto.';
+const AVISO_COMPROVANTE_FALHOU ='⚠️ Não consegui registrar esse comprovante. Manda de novo em instantes.';
 
 // null = nada a dizer no grupo de vendas (comprovante registrado).
 function avisoComprovanteVendas(comp) {
   if (!comp) return null;
+  if (comp.falhaTecnica) return AVISO_COMPROVANTE_REENVIE;
   if (!comp.lido) return AVISO_COMPROVANTE_ILEGIVEL;
   if (comp.erro) return AVISO_COMPROVANTE_FALHOU;
   if (comp.duplicado && comp.motivo === 'codigo') return AVISO_COMPROVANTE_DUPLICADO;
@@ -6883,6 +6925,7 @@ module.exports = {
   splitMessage,
   // Teste: esperas curtas entre as tentativas de envio.
   _esperasTelegramTeste: (ms) => ESPERAS_TELEGRAM_MS.splice(0, ESPERAS_TELEGRAM_MS.length, ...ms),
+  _esperasComprovanteTeste: (ms) => ESPERAS_COMPROVANTE_MS.splice(0, ESPERAS_COMPROVANTE_MS.length, ...ms),
   parseContagem,
   handleContagem,
   parseLevar,
