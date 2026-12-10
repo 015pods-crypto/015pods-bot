@@ -5147,9 +5147,143 @@ teste('/meia desfazer e /meia fora do grupo de vendas continuam como antes', asy
   assert.strictEqual(chamadas.filter(c => c.fn === 'bot_meia').pop().body.p_desfazer, true);
   const antes = chamadas.length;
   const [fora] = await mandar(ctx.webhook, update('/meia\n-1 Ignite 5500 watermelon ice', { chat: GRUPO_REPOSICAO }));
-  assert.ok(/Venda é no grupo de vendas|O \/meia é no grupo de VENDAS/.test(fora.text), fora.text);
+  assert.strictEqual(fora.text, '⚠️ Não registrei. Mande o comando e a venda em mensagens separadas.');
   await new Promise(res => setTimeout(res, 120));
   assert.strictEqual(chamadas.slice(antes).filter(c => GRAVAM.test(c.fn)).length, 0, 'fora do grupo de vendas nada é gravado');
+});
+
+// --- comando na primeira linha com venda embaixo (10/12/2026) ----------------
+
+const NAO_REGISTREI = '⚠️ Não registrei. Mande o comando e a venda em mensagens separadas.';
+
+teste('comando na primeira linha com venda embaixo: nada roda, nada grava, e o bot avisa', async (ctx) => {
+  estadoDividido(true);
+  respostas.bot_movimentar_estoque = baixaWatermelon();
+  respostas.bot_atacado_ultima = { status: 200, body: { ok: true, tem: true, sale_ids: ['w1'], texto: '1x Ignite', autor: String(FUNCIONARIO), fechada: false } };
+  respostas.bot_desmarcar_atacado = { status: 200, body: { ok: true } };
+  respostas.bot_correcao_lista_dias = listaCorrecao();
+  respostas.bot_meia = { status: 200, body: { ...MEIA_OK } };
+  const casos = [
+    '/desatacado\n-1 Ignite 5500 watermelon ice',
+    '/desatacado\n\n-1 Ignite 5500 watermelon ice\n+100 dinheiro',
+    '/desatacado -1 Ignite 5500 watermelon ice',
+    '/comissao\n-1 Ignite 5500 watermelon ice',
+    '/correção\n-2 Elfbar 30000 Cherry',
+    '/correção 1\n-2 Elfbar 30000 Cherry',
+    '/estoque\n-Ignite 5500 watermelon ice',
+    '/ativar\n-1 Ignite 5500 watermelon ice',
+    '/comandos\n-1 Ignite 5500 watermelon ice',
+    '/dinheiro\n+100 dinheiro',
+    '/meia desfazer\n-1 Ignite 5500 watermelon ice',
+    '/DESATACADO@PodsEstoqueBot\nvenda do joão\n-1 Ignite 5500 watermelon ice',
+  ];
+  for (const texto of casos) {
+    const antes = chamadas.length;
+    const msgs = await mandarTudo(ctx.webhook, update(texto, { chat: GRUPO_RODRIGO, from: FUNCIONARIO }));
+    assert.strictEqual(msgs.length, 1, `uma resposta só: ${JSON.stringify(texto)}`);
+    assert.strictEqual(msgs[0].text, NAO_REGISTREI, texto);
+    const feitas = chamadas.slice(antes).map(c => c.fn);
+    assert.deepStrictEqual(feitas.filter(fn => /moviment|despesa|meia|atacado|comprovante|consign|correcao|comissao|ativar|ler_estoque/.test(fn)), [], `nada executado: ${texto}`);
+  }
+  // no grupo de reposição (entrada embaixo de comando) e na legenda de uma foto
+  const [rep] = await mandar(ctx.webhook, update('/estoque\n+5 Ignite 5500 watermelon ice', { chat: GRUPO_REPOSICAO }));
+  assert.strictEqual(rep.text, NAO_REGISTREI);
+  const antes = chamadas.length;
+  const fotos = await mandarTudo(ctx.webhook, updateArquivo({ chat: GRUPO_RODRIGO, from: FUNCIONARIO, caption: '/desatacado\n-1 Ignite 5500 watermelon ice' }));
+  assert.strictEqual(fotos.length, 1);
+  assert.strictEqual(fotos[0].text, NAO_REGISTREI);
+  assert.deepStrictEqual(chamadas.slice(antes).filter(c => /moviment|atacado|comprovante/.test(c.fn)).map(c => c.fn), []);
+});
+
+teste('comando sozinho, e comandos que leem as linhas de baixo, continuam como antes', async (ctx) => {
+  estadoDividido(true);
+  const f = ctx.mod.comandoComVendaEmbaixo;
+  assert.strictEqual(f('/desatacado', '/desatacado'), false);
+  assert.strictEqual(f('/correção 2', '/correção'), false);
+  assert.strictEqual(f('/estoque detalhado', '/estoque'), false);
+  assert.strictEqual(f('/setgrupopedidos -1001234567890', '/setgrupopedidos'), false);
+  assert.strictEqual(f('/atacado\n-2 Elfbar 30000 Cherry', '/atacado'), false);
+  assert.strictEqual(f('/troca defeito\n-1 Ignite V50 Grape', '/troca'), false);
+  assert.strictEqual(f('/consignado João\n-2 Ignite V50 Grape', '/consignado'), false);
+  assert.strictEqual(f('/meia\n-1 Ignite 5500 Grape', '/meia'), false, '/meia junto tem caminho próprio');
+  assert.strictEqual(f('-1 Ignite 5500 Grape\n+100 dinheiro', '-1'), false, 'venda normal não é comando');
+  assert.strictEqual(f('/comissao\nobrigado - valeu', '/comissao'), false, 'traço no meio da frase não é venda');
+  assert.strictEqual(f('/desatacado\n-1 Ignite 5500 Grape', '/desatacado'), true);
+  // /atacado com a venda embaixo continua lançando
+  respostas.bot_movimentar_estoque = baixaWatermelon();
+  respostas.bot_marcar_atacado = { status: 200, body: { ok: true, ja_marcada: false } };
+  const antes = chamadas.length;
+  const [r] = await mandar(ctx.webhook, update('/atacado\n-1 Ignite 5500 watermelon ice', { chat: GRUPO_RODRIGO, from: FUNCIONARIO }));
+  assert.ok(/Baixa registrada/.test(r.text) && /ATACADO/.test(r.text), r.text);
+  assert.strictEqual(chamadas.slice(antes).filter(c => c.fn === 'bot_movimentar_estoque').length, 1);
+});
+
+// --- /desatacado guardado no banco (10/12/2026) ------------------------------
+
+teste('/desatacado depois de o bot reiniciar: acha a marcação no banco e desfaz', async (ctx) => {
+  estadoDividido(true);
+  respostas.bot_movimentar_estoque = baixaWatermelon();
+  respostas.bot_marcar_atacado = { status: 200, body: { ok: true, ja_marcada: false } };
+  respostas.bot_dono_do_grupo = { status: 200, body: false };
+  // a venda de atacado entra: a marcação vai para o banco com o grupo, a venda e quem marcou
+  let antes = chamadas.length;
+  await mandar(ctx.webhook, update('/atacado\n-1 Ignite 5500 watermelon ice', { chat: GRUPO_RODRIGO, from: FUNCIONARIO }));
+  const lembrar = chamadas.slice(antes).filter(c => c.fn === 'bot_atacado_lembrar');
+  assert.strictEqual(lembrar.length, 1);
+  assert.strictEqual(lembrar[0].body.p_chat, String(GRUPO_RODRIGO));
+  assert.deepStrictEqual(lembrar[0].body.p_sale_ids, ['w1']);
+  assert.strictEqual(lembrar[0].body.p_autor, String(FUNCIONARIO));
+
+  // o bot reinicia: a memória some
+  ctx.mod._resetEstadoTeste(); estadoDividido(true);
+  respostas.bot_atacado_ultima = { status: 200, body: { ok: true, tem: true, sale_ids: ['w1'], texto: '1x Ignite 5500 – Watermelon Ice', autor: String(FUNCIONARIO), fechada: false } };
+  respostas.bot_desmarcar_atacado = { status: 200, body: { ok: true, ja_desmarcada: false } };
+  antes = chamadas.length;
+  const [resp] = await mandar(ctx.webhook, update('/desatacado', { chat: GRUPO_RODRIGO, from: FUNCIONARIO }));
+  await new Promise(res => setTimeout(res, 120));
+  assert.ok(/Atacado desfeito/.test(resp.text) && /continua valendo/.test(resp.text), resp.text);
+  const feitas = chamadas.slice(antes);
+  assert.strictEqual(feitas.find(c => c.fn === 'bot_atacado_ultima').body.p_chat, String(GRUPO_RODRIGO));
+  assert.deepStrictEqual(feitas.filter(c => c.fn === 'bot_desmarcar_atacado').map(c => c.body.p_sale_id), ['w1']);
+  assert.strictEqual(feitas.filter(c => c.fn === 'bot_atacado_esquecer').length, 1, 'depois de desfazer, a marcação sai do banco');
+});
+
+teste('/desatacado pelo banco: mesmas regras de quem pode, sem marcação avisa, mês fechado não desfaz', async (ctx) => {
+  estadoDividido(true);
+  respostas.bot_dono_do_grupo = { status: 200, body: false };
+  respostas.bot_desmarcar_atacado = { status: 200, body: { ok: true } };
+  // quem não marcou e não é dono nem o vendedor do grupo: recusado
+  respostas.bot_atacado_ultima = { status: 200, body: { ok: true, tem: true, sale_ids: ['w1'], texto: '1x Ignite', autor: '4242', fechada: false } };
+  let antes = chamadas.length;
+  const [nao] = await mandar(ctx.webhook, update('/desatacado', { chat: GRUPO_RODRIGO, from: FUNCIONARIO }));
+  assert.ok(/Só quem marcou/.test(nao.text), nao.text);
+  assert.strictEqual(chamadas.slice(antes).filter(c => c.fn === 'bot_desmarcar_atacado').length, 0);
+  // o dono pode
+  const [sim] = await mandar(ctx.webhook, update('/desatacado', { chat: GRUPO_RODRIGO, from: DONO }));
+  assert.ok(/Atacado desfeito/.test(sim.text), sim.text);
+  // banco sem marcação para este grupo
+  respostas.bot_atacado_ultima = { status: 200, body: { ok: true, tem: false } };
+  const [vazio] = await mandar(ctx.webhook, update('/desatacado', { chat: GRUPO_RODRIGO, from: DONO }));
+  assert.ok(/Não tenho marcação recente/.test(vazio.text), vazio.text);
+  // venda de mês de comissão já fechado
+  respostas.bot_atacado_ultima = { status: 200, body: { ok: true, tem: true, sale_ids: ['w1'], texto: '1x Ignite', autor: null, fechada: true } };
+  antes = chamadas.length;
+  const [fech] = await mandar(ctx.webhook, update('/desatacado', { chat: GRUPO_RODRIGO, from: DONO }));
+  assert.ok(/mês de comissão já fechado/.test(fech.text), fech.text);
+  assert.strictEqual(chamadas.slice(antes).filter(c => c.fn === 'bot_desmarcar_atacado').length, 0);
+});
+
+teste('/desatacado: se o banco das marcações não responder, vale a memória (como era antes)', async (ctx) => {
+  estadoDividido(true);
+  respostas.bot_movimentar_estoque = baixaWatermelon();
+  respostas.bot_marcar_atacado = { status: 200, body: { ok: true, ja_marcada: false } };
+  respostas.bot_atacado_lembrar = { status: 500, body: { message: 'caiu' } };
+  respostas.bot_atacado_ultima = { status: 500, body: { message: 'caiu' } };
+  respostas.bot_desmarcar_atacado = { status: 200, body: { ok: true } };
+  const [v] = await mandar(ctx.webhook, update('/atacado\n-1 Ignite 5500 watermelon ice', { chat: GRUPO_RODRIGO, from: FUNCIONARIO }));
+  assert.ok(/Baixa registrada/.test(v.text) && /ATACADO/.test(v.text), v.text);
+  const [resp] = await mandar(ctx.webhook, update('/desatacado', { chat: GRUPO_RODRIGO, from: FUNCIONARIO }));
+  assert.ok(/Atacado desfeito/.test(resp.text), resp.text);
 });
 
 async function main() {

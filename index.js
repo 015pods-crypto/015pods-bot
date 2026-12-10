@@ -97,6 +97,24 @@ function comandoDesligado(cmd, text) {
 }
 const textoDesligado = (c) => `🚫 \`${c}\` foi desligado. Mande /comandos para ver o que vale neste grupo.`;
 
+// 10/12/2026: comando na primeira linha com linhas de venda (ou entrada)
+// embaixo. Antes o comando rodava e as linhas eram ignoradas sem aviso. Agora
+// nada é executado e o bot avisa. Ficam de fora os comandos que LEEM as linhas
+// de baixo (/atacado, /troca, /consignado, /poddomes, /levar, /tirar) e o
+// /meia junto com a venda, que tem caminho próprio.
+const AVISO_COMANDO_COM_VENDA = '⚠️ Não registrei. Mande o comando e a venda em mensagens separadas.';
+const COMANDOS_COM_LINHAS = new Set(['/atacado', '/troca', '/consignado', '/poddomes', '/levar', '/tirar']);
+function comandoComVendaEmbaixo(text, cmd, { contarMeia = false } = {}) {
+  if (!cmd || cmd.charAt(0) !== '/' || COMANDOS_COM_LINHAS.has(cmd)) return false;
+  if (cmd === '/meia' && !contarMeia) return false;
+  // /setgrupo... leva o número do grupo, que é negativo ("-100123"): não é venda.
+  if (cmd.startsWith('/setgrupo')) return false;
+  const [primeira, ...resto] = String(text || '').split('\n').map(l => l.trim());
+  // na própria linha do comando só conta "-1 Produto" (sinal, quantidade e nome)
+  if (/^\/\S+\s+[-+]\s*\d+\s+\S/.test(primeira)) return true;
+  return resto.some(l => /^[-+]\s*[0-9A-Za-zÀ-ÿ]/.test(l));
+}
+
 const AVISO_TEXTO_EXEMPLOS = '🛑 Essa mensagem parece um texto com vários exemplos, não um lançamento. Não gravei nada. Se for venda de verdade, mande só as linhas da venda.';
 function pareceTextoDeExemplos(todasLinhas, linhasEstoque, registros) {
   const baixas = linhasEstoque.filter(l => l.startsWith('-')).length;
@@ -1041,7 +1059,7 @@ async function marcarVendasAtacado(chatId, baixas, from) {
 
   const out = [];
   if (marcadas.length) {
-    lembrarMarcacao(chatId, idsMarcados, marcadas.join(', '), from && from.id);
+    await lembrarMarcacao(chatId, idsMarcados, marcadas.join(', '), from && from.id);
     out.push(`🏷️ *ATACADO:* ${marcadas.map(escapeMd).join(', ')}`);
     out.push(`_${AVISO_DESFAZER}_`);
   }
@@ -2281,10 +2299,33 @@ function separarControleAtacado(texto) {
 // Guarda os IDs, não "a última venda" — desfazer também precisa de alvo fixo.
 const ultimaMarcacao = new Map(); // chatKey -> { saleIds, texto, at }
 
-function lembrarMarcacao(chatId, saleIds, texto, autorId) {
+// 10/12/2026: a marcação também fica no banco (bot_atacado_lembrar), para o
+// /desatacado funcionar depois de o bot reiniciar. A memória é só reserva.
+async function lembrarMarcacao(chatId, saleIds, texto, autorId) {
   const ids = (saleIds || []).filter(Boolean).map(String);
   if (!ids.length) return;
-  ultimaMarcacao.set(String(chatId), { saleIds: ids, texto, at: Date.now(), autor: autorId != null ? String(autorId) : null });
+  const autor = autorId != null ? String(autorId) : null;
+  ultimaMarcacao.set(String(chatId), { saleIds: ids, texto, at: Date.now(), autor });
+  try {
+    await callRpc('bot_atacado_lembrar', { p_token: BOT_SYNC_TOKEN, p_chat: String(chatId), p_sale_ids: ids, p_texto: String(texto || ''), p_autor: autor });
+  } catch (err) {
+    console.error('bot_atacado_lembrar:', err.message);
+  }
+}
+
+// A última marcação deste chat: a do banco manda; se o banco não responder,
+// vale a da memória.
+async function marcacaoDoChat(chatId) {
+  try {
+    const d = await callRpc('bot_atacado_ultima', { p_token: BOT_SYNC_TOKEN, p_chat: String(chatId) });
+    if (d && d.ok === true) {
+      if (!d.tem) return null;
+      return { saleIds: (d.sale_ids || []).map(String), texto: String(d.texto || ''), autor: d.autor != null ? String(d.autor) : null, fechada: !!d.fechada };
+    }
+  } catch (err) {
+    console.error('bot_atacado_ultima:', err.message);
+  }
+  return ultimaMarcacao.get(String(chatId)) || null;
 }
 
 const AVISO_DESFAZER = 'Se não era essa, responda `/desatacado`.';
@@ -2326,7 +2367,7 @@ async function handleAtacado(chatId, from) {
   const ids = (Array.isArray(venda.sale_ids) && venda.sale_ids.length ? venda.sale_ids : [venda.sale_id]).map(String);
   const notaMeia = venda.meia ? '\n🤝 _Está como meia comissão: metade do valor de atacado para cada um._' : '';
   if (venda.ja_marcada) {
-    lembrarMarcacao(chatId, ids, texto);
+    await lembrarMarcacao(chatId, ids, texto);
     await sendTelegram(chatId, `🏷️ A última venda já estava marcada como atacado: *${escapeMd(texto)}*.${notaMeia}\n${AVISO_DESFAZER}`);
     return;
   }
@@ -2336,14 +2377,14 @@ async function handleAtacado(chatId, from) {
     if (!marca.ok) { await sendTelegram(chatId, `⚠️ ${marca.msg}`); return; }
   }
 
-  lembrarMarcacao(chatId, ids, texto);
+  await lembrarMarcacao(chatId, ids, texto);
   await sendTelegram(chatId, `🏷️ Marquei como atacado: *${escapeMd(texto)}*.${notaMeia}\n${AVISO_DESFAZER}`);
 }
 
 // /desatacado — tira a marca da última venda (ou vendas) que ESTE chat marcou.
 async function handleDesatacado(chatId, from) {
   const userId = from && from.id;
-  const m = ultimaMarcacao.get(String(chatId));
+  const m = await marcacaoDoChat(chatId);
   // Quem marcou (escreveu "atacado" na baixa) pode desfazer a própria marca.
   const autorDaMarca = m && m.autor && userId != null && m.autor === String(userId);
   if (!autorDaMarca && !(await podeAtacadoAqui(chatId, userId))) {
@@ -2352,6 +2393,10 @@ async function handleDesatacado(chatId, from) {
   }
   if (!m) {
     await sendTelegram(chatId, '🤷 Não tenho marcação recente pra desfazer neste chat.');
+    return;
+  }
+  if (m.fechada) {
+    await sendTelegram(chatId, '⚠️ Essa venda é de um mês de comissão já fechado. Não dá para desfazer a marca pelo bot.');
     return;
   }
 
@@ -2372,7 +2417,11 @@ async function handleDesatacado(chatId, from) {
     desfeitas.push(id);
   }
 
-  if (desfeitas.length) ultimaMarcacao.delete(String(chatId));
+  if (desfeitas.length) {
+    ultimaMarcacao.delete(String(chatId));
+    try { await callRpc('bot_atacado_esquecer', { p_token: BOT_SYNC_TOKEN, p_chat: String(chatId) }); }
+    catch (err) { console.error('bot_atacado_esquecer:', err.message); }
+  }
   const linhas = [];
   if (desfeitas.length) {
     linhas.push(`↩️ Atacado desfeito: *${escapeMd(m.texto)}*.`,
@@ -6583,6 +6632,10 @@ async function processarWebhook(req) {
     const ctxErro = contextoErro.getStore();
     if (ctxErro) { ctxErro.chat = chatKey; ctxErro.user = fromId; ctxErro.chave = chaveDaMensagem(text, cmd, { arquivo: !!arquivoComprovante(msg) }); }
 
+    // Comando com venda embaixo: nada roda aqui em cima; a resposta sai depois
+    // de saber que grupo é (mais abaixo).
+    const suspeita = !!body.message && comandoComVendaEmbaixo(text, cmd);
+    if (!suspeita) {
     // /comandos (e /ajuda): em qualquer grupo do bot, a lista do que vale ali.
     if (cmd === '/comandos' || cmd === '/ajuda' || cmd === '/start') {
       if (body.message) { registrarUso('/comandos', chatKey); await handleComandos(chatId, text, msg); }
@@ -6659,6 +6712,7 @@ async function processarWebhook(req) {
       if (aqui && body.message) await handleComandoTarefa(chatId, cmd, text, msg);
       return;
     }
+    } // fim do if (!suspeita)
 
     // Os dois grupos, o privado do Lucas e o grupo de pedidos são atendidos;
     // o resto é ignorado.
@@ -6702,6 +6756,11 @@ async function processarWebhook(req) {
       if (arquivoComprovante(msg) || ehMovimento) {
         await sendTelegram(chatId, grupoEmEspera ? AVISO_GRUPO_EM_ESPERA : AVISO_GRUPO_ANTIGO);
       }
+      return;
+    }
+
+    if (suspeita) {
+      await sendTelegram(chatId, AVISO_COMANDO_COM_VENDA);
       return;
     }
 
@@ -6771,6 +6830,13 @@ async function processarWebhook(req) {
         text = sm.texto;
         cmd = text.split(/\s+/)[0].toLowerCase().split('@')[0];
       }
+    }
+
+    // "/meia desfazer" (ou /meia fora do grupo de vendas) com venda embaixo:
+    // o /meia junto não se aplicou, então a venda seria ignorada. Avisa.
+    if (!meiaJunto && body.message && comandoComVendaEmbaixo(text, cmd, { contarMeia: true })) {
+      await sendTelegram(chatId, AVISO_COMANDO_COM_VENDA);
+      return;
     }
 
     // A foto viaja junto pro fluxo de movimento; comando (/) não leva.
@@ -7175,6 +7241,7 @@ module.exports = {
   comandoDesligado,
   pareceTextoDeExemplos,
   separarControleMeia,
+  comandoComVendaEmbaixo,
   ehLinhaDeEstoque,
   textoAtivado,
   semToken,
