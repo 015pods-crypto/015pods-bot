@@ -525,6 +525,7 @@ teste('mensagem mista: despesa e reposição na mesma mensagem seguem rotas dife
     },
   };
   await mandar(ctx.webhook, update('+25 ENTREGA ROD\n+3 ignite 8000 cactus', { chat: GRUPO_REPOSICAO }));
+  await new Promise(r => setTimeout(r, 300)); // espera o bot terminar a segunda parte
 
   const despesa = chamadas.filter(c => c.fn === 'bot_despesa_rod_registrar');
   const estoque = chamadas.filter(c => c.fn === 'bot_movimentar_estoque');
