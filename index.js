@@ -501,22 +501,127 @@ async function handleAtivar(chatId, text, from) {
 // /meia — os dois trabalharam na mesma venda: o estoque sai de quem deu a
 // baixa e a comissão é dividida meio a meio. Vale para a última baixa do grupo
 // (todas as linhas da mensagem). `/meia desfazer` tira a marca.
-async function handleMeia(chatId, text, from) {
+//
+// Três jeitos (10/12/2026):
+//   /meia sozinho               -> a última venda do grupo (bot_meia, como sempre)
+//   /meia respondendo uma venda -> aquela venda (bot_meia_venda)
+//   /meia junto com a venda     -> a venda da própria mensagem; quem cuida é o
+//                                  handleMovimentos (opts.meia), numa resposta só
+const RE_CONTROLE_MEIA = /^\/meia(@\S+)?(?=\s|$)[ \t]*/i;
+const RE_MEIA_DESFAZER = /^(desfaz|desfazer|tirar|cancela|cancelar|nao|não)\b/i;
+const AVISO_MEIA_SEM_VENDA = '⚠️ Não achei venda para dividir. Mande o /meia junto com a venda ou logo depois dela.';
+
+// Tira a linha (ou o prefixo) "/meia" da mensagem, esteja onde estiver.
+// -> { controle, texto, temItem }. "/meia desfazer" continua sendo comando.
+function separarControleMeia(texto) {
+  let controle = false;
+  const linhas = [];
+  for (const bruta of String(texto || '').split('\n')) {
+    const linha = bruta.trim();
+    const m = linha.match(RE_CONTROLE_MEIA);
+    if (!m) { linhas.push(bruta); continue; }
+    const resto = linha.slice(m[0].length).trim();
+    if (RE_MEIA_DESFAZER.test(resto)) return { controle: false, texto: String(texto || '').trim(), temItem: false };
+    controle = true;
+    if (resto) linhas.push(resto);
+  }
+  return {
+    controle,
+    texto: linhas.join('\n').trim(),
+    temItem: linhas.some(l => /^[-+]/.test(l.trim())),
+  };
+}
+
+// De qual venda é cada mensagem (pra achar a venda quando o /meia vem em
+// resposta). Só memória: depois de um reinício, o banco acha pela hora.
+const VENDAS_POR_MENSAGEM_MAX = 500;
+const vendasPorMensagem = new Map(); // `${chatId}:${messageId}` -> [sale_id]
+function lembrarVendasDaMensagem(chatId, messageId, ids) {
+  if (messageId == null || !ids || !ids.length) return;
+  vendasPorMensagem.set(`${chatId}:${messageId}`, ids);
+  if (vendasPorMensagem.size > VENDAS_POR_MENSAGEM_MAX) vendasPorMensagem.delete(vendasPorMensagem.keys().next().value);
+}
+
+// A mensagem respondida é uma venda? Devolve como o banco deve achá-la, ou
+// null quando não é venda (conversa, comando, mensagem de outra coisa).
+async function vendaDaMensagemRespondida(chatId, r) {
+  const ids = vendasPorMensagem.get(`${chatId}:${r.message_id}`);
+  if (ids) return { p_sale_ids: ids };
+  if (!r.date) return null;
+  const txt = String(r.text || r.caption || '');
+  const quando = new Date(Number(r.date) * 1000).toISOString();
+  if (r.from && r.from.is_bot) {
+    // a confirmação do próprio bot ("Baixa registrada")
+    if (!/Baixas? registradas?/.test(txt)) return null;
+    let un = 0;
+    for (const m of txt.matchAll(/Saiu:\s*(\d+)/g)) un += Number(m[1]);
+    for (const m of txt.matchAll(/:\s*-(\d+)\s*\(restante/g)) un += Number(m[1]);
+    return { p_msg_ts: quando, p_do_bot: true, p_unidades: un || null };
+  }
+  const palavras = await palavrasDespesa();
+  let un = 0;
+  for (const l of txt.split('\n').map(x => x.trim())) {
+    if (!l.startsWith('-') || parseRegistroRod(l, palavras)) continue;
+    const p = parseMovimentoLine(l);
+    if (p && !p.invalid) un += p.qtd;
+  }
+  if (!un) return null;
+  return { p_msg_ts: quando, p_do_bot: false, p_unidades: un };
+}
+
+// O /meia veio na mesma mensagem da venda: divide as vendas que acabaram de
+// entrar (pelos ids, nunca "a última") e devolve as linhas da confirmação.
+async function linhasMeiaJunto(chatId, baixasOk, from) {
+  if (!baixasOk.length) return ['🤝 _Comissão não dividida: nenhuma venda entrou nessa mensagem._'];
+  let d = null;
+  try {
+    d = await callRpc('bot_meia_venda', {
+      p_token: BOT_SYNC_TOKEN, p_meta: { chat_id: String(chatId), ...metaUsuario(from) },
+      p_sale_ids: baixasOk.map(r => r.saleId),
+    });
+  } catch (err) {
+    console.error('bot_meia_venda (junto):', err.message);
+    return ['⚠️ A venda entrou, mas não consegui dividir a comissão. Mande `/meia` sozinho agora.'];
+  }
+  if (!d || !d.ok) {
+    return [`⚠️ A venda entrou, mas a comissão não foi dividida: ${escapeMd(String((d && d.erro) || 'tente mandar /meia sozinho agora.'))}`];
+  }
+  return [
+    `🤝 *Comissão dividida:* metade para ${escapeMd(String(d.dono))}, metade para ${escapeMd(String(d.outro))}.`,
+    '_Errou? Mande_ `/meia desfazer`',
+  ];
+}
+
+async function handleMeia(chatId, text, from, respondida) {
   const desfazer = /^\/meia(@\S+)?\s+(desfaz|desfazer|tirar|cancela|cancelar|nao|não)\b/i.test(String(text || ''));
+  const meta = { chat_id: String(chatId), ...metaUsuario(from) };
   let d;
   try {
-    d = await callRpc('bot_meia', { p_token: BOT_SYNC_TOKEN, p_meta: { chat_id: String(chatId), ...metaUsuario(from) }, p_desfazer: desfazer });
+    if (respondida) {
+      const alvo = await vendaDaMensagemRespondida(chatId, respondida);
+      if (!alvo) {
+        await sendTelegram(chatId, '⚠️ A mensagem respondida não é uma venda. Responda à mensagem da venda, ou mande o /meia junto com a venda ou logo depois dela.');
+        return;
+      }
+      d = await callRpc('bot_meia_venda', { p_token: BOT_SYNC_TOKEN, p_meta: meta, ...alvo, p_desfazer: desfazer });
+    } else {
+      d = await callRpc('bot_meia', { p_token: BOT_SYNC_TOKEN, p_meta: meta, p_desfazer: desfazer });
+    }
   } catch (err) {
     console.error('bot_meia:', err.message);
     await sendTelegram(chatId, '⚠️ Não consegui marcar a meia comissão. Tente de novo.');
     return;
   }
-  if (!d || !d.ok) { await sendTelegram(chatId, `⚠️ ${escapeMd(String((d && d.erro) || 'Não consegui marcar.'))}`); return; }
+  if (!d || !d.ok) {
+    const erro = String((d && d.erro) || 'Não consegui marcar.');
+    await sendTelegram(chatId, /^Não achei venda nas últimas/.test(erro) ? AVISO_MEIA_SEM_VENDA : `⚠️ ${escapeMd(erro)}`);
+    return;
+  }
   const itens = escapeMd(String(d.itens || ''));
   if (d.desfeito) {
     await sendTelegram(chatId, d.estava_marcada
       ? `↩️ Meia comissão desfeita: ${itens} (${escapeMd(String(d.quando))}). A comissão volta inteira para ${escapeMd(String(d.dono))}.`
-      : `ℹ️ A última venda (${itens}) não estava como meia comissão.`);
+      : `ℹ️ ${respondida ? 'Essa venda' : 'A última venda'} (${itens}) não estava como meia comissão.`);
     return;
   }
   await sendTelegram(chatId, d.ja_marcada
@@ -546,6 +651,7 @@ function _resetEstadoTeste() {
   cacheConfig.clear();
   fornecedorPendente.clear();
   correcaoListada.clear();
+  vendasPorMensagem.clear();
   ultimaMarcacao.clear();
   caixaListado.clear();
   lembreteChipsEnviado = '';
@@ -842,7 +948,7 @@ async function handleMovimentos(chatId, lines, messageId, forcarAtacado, msgComp
         await sendTelegram(chatId, '⚠️ Não entendi de qual estoque é. *Nada foi lançado.* Mande de novo.' + (comp ? '\n_O comprovante ficou registrado._' : ''));
         return;
       }
-      guardarPerguntaEstoque(chatId, from, { lines, messageId, forcarAtacado, msgComprovante, from, tentativas, compPronto: (comp || avisoComp) ? { comp, avisoComp } : null });
+      guardarPerguntaEstoque(chatId, from, { lines, messageId, forcarAtacado, msgComprovante, from, tentativas, meia: !!opts.meia, compPronto: (comp || avisoComp) ? { comp, avisoComp } : null });
       await sendTelegram(chatId, textoPerguntaEstoque(await estadoEstoque(), tentativas > 1));
       return;
     }
@@ -873,6 +979,9 @@ async function handleMovimentos(chatId, lines, messageId, forcarAtacado, msgComp
   const aMarcar = results.filter(r => r.ok && r.op === 'baixa' && r.atacado);
   if (aMarcar.length) linhasMsg.push(...(await marcarVendasAtacado(chatId, aMarcar, from)));
 
+  const baixasOk = results.filter(r => r.ok && r.op === 'baixa' && r.saleId);
+  lembrarVendasDaMensagem(chatId, messageId, baixasOk.map(r => r.saleId));
+
   // De quem é a venda: só quando alguma baixa entrou (entrada não é venda).
   if (dataEstoque && results.some(r => r.ok)) linhasMsg.push(`📦 Estoque: ${escapeMd(String(dataEstoque))}`);
   if (results.some(r => r.ok && r.op === 'baixa') && vendedor !== undefined) {
@@ -880,6 +989,11 @@ async function handleMovimentos(chatId, lines, messageId, forcarAtacado, msgComp
       ? `👤 Venda de: ${escapeMd(String(vendedor))}`
       : '⚠️ Essa venda ficou sem vendedor. Mande /sou SeuNome uma vez para ligar seu Telegram.');
   }
+
+  // /meia na mesma mensagem: a venda que acabou de entrar já sai dividida, e
+  // o +DINHEIRO da mensagem vem junto, tudo numa confirmação só.
+  if (opts.meia) linhasMsg.push(...(await linhasMeiaJunto(chatId, baixasOk, from)));
+  if (opts.linhasDepois && opts.linhasDepois.length) linhasMsg.push(...opts.linhasDepois);
 
   if (avisoComp) linhasMsg.push('', avisoComp);
 
@@ -905,6 +1019,7 @@ async function handleMovimentos(chatId, lines, messageId, forcarAtacado, msgComp
     const itens = results.filter(r => r.ok && r.op === 'baixa').map(r => `${r.qtd}x ${r.modelo} – ${r.sabor}`);
     await publicarComprovante(comp, msgComprovante, itens);
   }
+  return true; // a confirmação (com as linhasDepois) saiu daqui
 }
 
 // Marca cada venda pelo SEU id — uma chamada por baixa, porque cada baixa cria
@@ -1577,7 +1692,7 @@ const USO_REGISTRO_ROD =
 
 // Registra cada lançamento e responde com o acumulado do ciclo — é essa linha
 // que dá visibilidade do total sem ninguém precisar somar na mão.
-async function handleRegistrosRod(chatId, registros, meta) {
+async function handleRegistrosRod(chatId, registros, meta, opts = {}) {
   const respostas = [];
   for (const d of registros) {
     if (d.invalid) {
@@ -1619,6 +1734,8 @@ async function handleRegistrosRod(chatId, registros, meta) {
       );
     }
   }
+  // `devolver`: quem chamou junta estas linhas na confirmação única da venda.
+  if (opts.devolver) return respostas;
   if (respostas.length) await sendTelegram(chatId, respostas.join('\n'));
 }
 
@@ -5325,8 +5442,8 @@ async function handleMotivoTroca(chatId, text, ids, chave) {
 // ---------------------------------------------------------------------------
 // /correção — desfazer uma venda lançada errado (grupo de vendas)
 //
-// "/correção" sozinho lista as vendas do dia de quem mandou (sócio vê as das
-// últimas 24h), numeradas. "/correção N" desfaz a venda N inteira: os itens
+// "/correção" sozinho lista as vendas dos últimos 7 dias de quem mandou (sócio
+// vê as de todos), numeradas. "/correção N" desfaz a venda N inteira: os itens
 // voltam pro estoque e a venda sai da comissão e do resumo do dia. Pra trocar
 // o sabor, desfaz e lança de novo. Sempre pelo id que veio da lista (igual ao
 // /caixa apagar): nunca "a última", que muda de alvo entre ler e digitar.
@@ -5392,6 +5509,52 @@ function tirarDoResumoDoDia(modelos) {
   }
 }
 
+// 10/12/2026: a lista passou de "só hoje" para os últimos 7 dias (contando
+// hoje, dia do calendário em Brasília), separada por dia, do mais recente para
+// o mais antigo, com hora, produto e valor. Se cabe numa mensagem, vai tudo;
+// se não, vai o dia de hoje e um botão para cada um dos outros dias. Nenhuma
+// venda fica de fora: os números valem para a lista inteira.
+const CORRECAO_DIAS = 7;
+const CORRECAO_CABE = 3500;
+const DIAS_SEMANA = ['domingo', 'segunda', 'terça', 'quarta', 'quinta', 'sexta', 'sábado'];
+
+function partesDoDia(dia) {
+  const [a, m, d] = String(dia || '').split('-').map(Number);
+  const dt = new Date(Date.UTC(a, (m || 1) - 1, d || 1));
+  return { dm: `${String(d).padStart(2, '0')}/${String(m).padStart(2, '0')}`, sem: DIAS_SEMANA[dt.getUTCDay()], dt };
+}
+function rotuloDiaCorrecao(dia, hoje) {
+  const { dm, sem, dt } = partesDoDia(dia);
+  if (dia === hoje) return `Hoje, ${dm} (${sem})`;
+  const h = partesDoDia(hoje).dt;
+  if (hoje && h - dt === 24 * 3600 * 1000) return `Ontem, ${dm} (${sem})`;
+  return `${dm} (${sem})`;
+}
+function linhaVendaCorrecao(v, n, socio) {
+  if (v.desfeita) return `*${n}.* ${escapeMd(String(v.hora || ''))} — _desfeita_`;
+  const quem = socio && v.vendedor ? ` · ${escapeMd(v.vendedor)}` : '';
+  const valor = v.valor != null && v.valor !== '' ? ` — R$ ${fmtBR(Number(v.valor) || 0)}` : '';
+  const marcas = `${v.atacado ? ' _(atacado)_' : ''}${v.meia ? ' 🤝' : ''}${v.fechada ? ' 🔒' : ''}`;
+  return `*${n}.* ${escapeMd(String(v.hora || ''))} — ${escapeMd(String(v.itens || ''))}${valor}${quem}${marcas}`;
+}
+// Dias da lista, do mais recente para o mais antigo, cada um com as suas
+// linhas já numeradas (o número é a posição na lista inteira).
+function diasDaCorrecao(lista) {
+  const dias = [];
+  lista.vendas.forEach((v, i) => {
+    const dia = String(v.dia || lista.hoje || '');
+    let d = dias[dias.length - 1];
+    if (!d || d.dia !== dia) { d = { dia, linhas: [], vivas: 0 }; dias.push(d); }
+    d.linhas.push(linhaVendaCorrecao(v, i + 1, lista.socio));
+    if (!v.desfeita) d.vivas++;
+  });
+  return dias;
+}
+const RODAPE_CORRECAO = [
+  'Pra desfazer uma venda lançada errado: `/correção N` (ex.: `/correção 1`).',
+  '_Os itens voltam pro estoque e saem da comissão. Depois é só lançar certo de novo._',
+];
+
 async function handleCorrecao(chatId, text, from) {
   const meta = metaUsuario(from);
   const chave = `${chatId}:${meta.user_id}`;
@@ -5400,35 +5563,58 @@ async function handleCorrecao(chatId, text, from) {
   if (!arg) {
     let d;
     try {
-      d = await callRpc('bot_correcao_lista', { p_token: BOT_SYNC_TOKEN, p_meta: meta });
+      d = await callRpc('bot_correcao_lista_dias', { p_token: BOT_SYNC_TOKEN, p_meta: meta, p_dias: CORRECAO_DIAS });
     } catch (err) {
-      console.error('bot_correcao_lista:', err.message);
+      console.error('bot_correcao_lista_dias:', err.message);
       await sendTelegram(chatId, rpcAusente(err.message)
-        ? '⚠️ A RPC `bot_correcao_lista` não existe no banco — falta rodar o db/correcao.sql.'
+        ? '⚠️ A RPC `bot_correcao_lista_dias` não existe no banco — falta rodar o db/meia-junto-correcao-7dias.sql.'
         : '⚠️ Não consegui buscar as vendas. Tente de novo.');
       return;
     }
     if (!d || d.ok === false) { await sendTelegram(chatId, `⚠️ ${escapeMd((d && d.erro) || 'Não consegui buscar as vendas.')}`); return; }
     const vendas = Array.isArray(d.vendas) ? d.vendas : [];
     if (!vendas.length) {
-      await sendTelegram(chatId, d.socio ? 'Nenhuma venda do bot nas últimas 24h.' : 'Você não tem venda lançada hoje.');
+      await sendTelegram(chatId, d.socio ? `Nenhuma venda do bot nos últimos ${CORRECAO_DIAS} dias.` : `Você não tem venda lançada nos últimos ${CORRECAO_DIAS} dias.`);
       return;
     }
-    correcaoListada.set(chave, { at: Date.now(), vendas });
-    const linhas = [d.socio ? '🛠️ *Vendas das últimas 24h*' : '🛠️ *Suas vendas de hoje*', ''];
-    vendas.forEach((v, i) => {
-      const quem = d.socio && v.vendedor ? ` · ${escapeMd(v.vendedor)}` : '';
-      linhas.push(`*${i + 1}.* ${escapeMd(String(v.hora || ''))}${quem} — ${escapeMd(String(v.itens || ''))}${v.atacado ? ' _(atacado)_' : ''}`);
-    });
-    linhas.push('', 'Pra desfazer uma venda lançada errado: `/correção N` (ex.: `/correção 1`).',
-      '_Os itens voltam pro estoque e saem da comissão. Depois é só lançar certo de novo._');
-    await sendTelegram(chatId, linhas.join('\n'));
+    const hoje = String(d.hoje || vendas[0].dia || '');
+    const lista = { at: Date.now(), vendas, socio: !!d.socio, hoje };
+    correcaoListada.set(chave, lista);
+    const dias = diasDaCorrecao(lista);
+    const titulo = `🛠️ *${d.socio ? 'Vendas' : 'Suas vendas'} dos últimos ${CORRECAO_DIAS} dias* (${vendas.length})`;
+    const temFechada = vendas.some(v => v.fechada);
+    const legenda = temFechada ? ['🔒 _mês de comissão já fechado: não dá pra desfazer pelo bot_'] : [];
+
+    const tudo = [titulo];
+    for (const dia of dias) tudo.push('', `📅 *${rotuloDiaCorrecao(dia.dia, hoje)}*`, ...dia.linhas);
+    tudo.push('', ...legenda, ...RODAPE_CORRECAO);
+    if (tudo.join('\n').length <= CORRECAO_CABE) {
+      await sendTelegram(chatId, tudo.join('\n'));
+      return;
+    }
+
+    // Lista grande: hoje inteiro (em quantas mensagens precisar) e um botão
+    // por dia para os outros dias.
+    const deHoje = dias.find(x => x.dia === hoje);
+    const cabeca = [titulo, '', `📅 *${rotuloDiaCorrecao(hoje, hoje)}*`, ...(deHoje ? deHoje.linhas : ['_Nenhuma venda hoje._'])];
+    await sendTelegram(chatId, cabeca.join('\n'));
+    const outros = dias.filter(x => x.dia !== hoje);
+    const botoes = [];
+    for (const x of outros) {
+      const { dm, sem } = partesDoDia(x.dia);
+      const b = { text: `${dm} ${sem} · ${x.linhas.length} ${x.linhas.length === 1 ? 'venda' : 'vendas'}`, callback_data: `cx:${x.dia}` };
+      const ultima = botoes[botoes.length - 1];
+      if (ultima && ultima.length < 2) ultima.push(b); else botoes.push([b]);
+    }
+    const pe = [...(outros.length ? ['👇 *Outros dias:* toque no dia para ver as vendas dele.', ''] : []), ...legenda, ...RODAPE_CORRECAO];
+    if (outros.length) await enviarComBotoes(chatId, pe.join('\n'), botoes);
+    else await sendTelegram(chatId, pe.join('\n'));
     return;
   }
 
   const n = /^\d+$/.test(arg) ? Number(arg) : NaN;
   if (!n) {
-    await sendTelegram(chatId, 'Uso: `/correção` pra ver suas vendas de hoje, e `/correção N` pra desfazer a venda N.');
+    await sendTelegram(chatId, `Uso: \`/correção\` pra ver suas vendas dos últimos ${CORRECAO_DIAS} dias, e \`/correção N\` pra desfazer a venda N.`);
     return;
   }
   const lista = correcaoListada.get(chave);
@@ -5441,20 +5627,45 @@ async function handleCorrecao(chatId, text, from) {
     await sendTelegram(chatId, `❌ Não existe o número ${n} na lista. Mande \`/correção\` pra ver de novo.`);
     return;
   }
+  if (venda.desfeita) {
+    await sendTelegram(chatId, `ℹ️ A venda ${n} já foi desfeita.`);
+    return;
+  }
   let r;
   try {
-    r = await callRpc('bot_correcao_desfazer', { p_token: BOT_SYNC_TOKEN, p_sale_id: venda.sale_id, p_meta: meta });
+    r = await callRpc('bot_correcao_desfazer_dias', { p_token: BOT_SYNC_TOKEN, p_sale_id: venda.sale_id, p_meta: meta, p_dias: CORRECAO_DIAS });
   } catch (err) {
-    console.error('bot_correcao_desfazer:', err.message);
+    console.error('bot_correcao_desfazer_dias:', err.message);
     await sendTelegram(chatId, '⚠️ Não consegui desfazer. Nada foi mudado; tente de novo.');
     return;
   }
   if (!r || r.ok === false) { await sendTelegram(chatId, `⚠️ ${escapeMd((r && r.erro) || 'Não consegui desfazer.')}`); return; }
-  tirarDoResumoDoDia(r.modelos);
+  // O contador reserva do resumo é só do dia de hoje: venda de outro dia não sai dele.
+  if (r.do_dia !== false) tirarDoResumoDoDia(r.modelos);
   lista.vendas[n - 1] = { ...venda, desfeita: true, sale_id: null };
+  const dia = r.dia || (venda.dia ? partesDoDia(venda.dia).dm : '');
   await sendTelegram(chatId,
-    `↩️ *Venda das ${escapeMd(String(r.hora || venda.hora || ''))} desfeita*\n${escapeMd(String(r.itens || venda.itens || ''))}\n` +
+    `↩️ *Venda ${dia ? `de ${escapeMd(String(dia))} ` : ''}às ${escapeMd(String(r.hora || venda.hora || ''))} desfeita*\n${escapeMd(String(r.itens || venda.itens || ''))}\n` +
     `_${Number(r.unidades) === 1 ? '1 item voltou' : `${Number(r.unidades) || 'Os'} itens voltaram`} pro estoque e saíram da comissão._`);
+}
+
+// Botão de um dia da lista do /correção ("cx:AAAA-MM-DD"): manda as vendas
+// daquele dia, com os mesmos números da lista de quem pediu.
+async function handleCallbackCorrecao(cq) {
+  const msg = cq.message || {};
+  const chatId = msg.chat && msg.chat.id;
+  const responder = (texto, alerta = false) => telegramApi('answerCallbackQuery', { callback_query_id: cq.id, text: texto, show_alert: alerta });
+  const m = String(cq.data || '').match(/^cx:(\d{4}-\d{2}-\d{2})$/);
+  if (!m || chatId == null) { await responder(''); return; }
+  const lista = correcaoListada.get(`${chatId}:${cq.from && cq.from.id}`);
+  if (!lista || Date.now() - lista.at > CORRECAO_LISTA_MS) {
+    await responder('Essa lista venceu ou é de outra pessoa. Mande /correção para abrir a sua.', true);
+    return;
+  }
+  const dia = diasDaCorrecao(lista).find(x => x.dia === m[1]);
+  if (!dia) { await responder('Sem vendas nesse dia.', true); return; }
+  await responder('');
+  await sendTelegram(chatId, [`📅 *${rotuloDiaCorrecao(dia.dia, lista.hoje)}*`, ...dia.linhas, '', '_Pra desfazer:_ `/correção N`'].join('\n'));
 }
 
 const AJUDA = '👋 *Bot de Estoque – 015 Pods*\n\n📦 */estoque* — Pods por modelo (acompanhamentos separados)\n🔎 */estoque detalhado* — Com os sabores de cada modelo\n🔴 */zerados* — Sem estoque\n🟡 */baixo* — Estoque = 1\n📊 */relatorio* — Resumo\n📅 */semana* — Relatório da semana (auto: domingo 14h)\n♻️ */reposicao* — Reposição (30 min)\n💰 */comissao* — Sua comissão do mês\n🙋 */sou Nome* — Liga seu Telegram ao vendedor (uma vez só)\n🆔 */meuid* — Seu ID do Telegram\n🛵 */despesas* — Entregas/despesas do Rod no ciclo\n💵 */dinheiro* — Dinheiro em mãos no ciclo\n🏷️ *+DESCONTO 20 motivo* — Desconto combinado na sua última venda\n✂️ */anular N* — Desconta N da sua comissão (`/anular 2 Gabriel`: sócio lança no nome de outro)\n➕ */adicionar N* — Soma N na comissão (só o dono; aceita nome no fim)\n↩️ */desanular N* — Desfaz um /anular (só o dono)\n\n➖ *Baixa (grupo de vendas):* `-1 Ignite 5500 Grape Ice`\n🏷️ *Atacado:* `-6 Elfbar 30000 Cherry atacado`, ou `/atacado` numa linha com o pedido colado embaixo\n↩️ *Desfazer atacado:* `/desatacado` (quem marcou, o dono ou o Rodrigo)\n🛠️ */correção* — lista suas vendas de hoje; `/correção N` desfaz a venda N (volta pro estoque e sai da comissão)\n↩️ */troca defeito* + itens embaixo — troca de cliente: tira do estoque, não é venda nem comissão (motivo: `defeito` ou `outro: ...`)\n📦 */consignado* `2 Ignite V50 Grape` — tira do estoque sem virar venda (vendas ou reposição; `/consignado pra João` + itens embaixo)\n📸 */stories* — mande o print do stories como foto, com /stories na legenda (vale bônus quando um sócio aprovar)\n🎁 */poddomes* `Ignite V55 Grape Ice` — seu pod grátis do mês (1 por mês, sem comissão). Sem produto: mostra se já usou\n↩️ */poddomes\\_desfazer* `Rodrigo` — desfaz o pod do mês (só sócios)\n📸 *Comprovante:* mande a foto/PDF no grupo de vendas — a leitura vai pro grupo de faturamento\n➕ *Entrada (grupo de reposição):* `+1 Ignite 5500 Grape Ice`\n🚚 */levar* `Ignite V400 Ice Menthol 3` — tira do Estoque 2 e põe na loja (reposição ou estoque atualizado)\n🛵 *Despesa do Rod:* `+25 ENTREGA` (ou `+18 UBER centro`)\n💵 *Dinheiro recebido:* `+100 DINHEIRO`\n↩️ *Estorno (lançou errado):* mesmo formato no negativo — `-25 ENTREGA`, `-50 DINHEIRO`\n\n📋 *Pedidos (grupo de pedidos):*\n`/fornecedor` — importar a lista do fornecedor\n`/apelido TE 30K = Elfbar 30000` — casar nome do fornecedor com o do sistema\n`/pedido` · `/pedido detalhe` — 3 partes: buscar no Estoque 2, pedido ao fornecedor (com botões) e ninguém tem\n`/traduzir` + a lista do fornecedor — devolve no formato da reposição (não dá entrada)\n\n💰 *Faturamento (grupo de faturamento):*\n`/faturamento` — resumo do mês (auto: 3h, o dia que fechou)\n`/faturamento 09/2026` — de um mês específico\n`/caixa` · `/caixa 15/09` — o que entrou de dinheiro no dia\n`/caixa corrigir` — lista numerada pra `/caixa apagar N` ou `/caixa valor N 235`\n`/geral` · `/fechamento` — painel e parcial do ciclo (só sócios)\n`/relatorio mes` — dia a dia do mês';
@@ -6334,6 +6545,7 @@ async function processarWebhook(req) {
       if (processedIds.has(body.update_id)) return;
       processedIds.add(body.update_id);
       if (String(cq.data || '').startsWith('rp:')) await handleCallbackReposicao(cq);
+      else if (String(cq.data || '').startsWith('cx:')) { if (ctxCq) ctxCq.chave = 'botao:correção'; await handleCallbackCorrecao(cq); }
       else await telegramApi('answerCallbackQuery', { callback_query_id: cq.id });
       return;
     }
@@ -6364,7 +6576,7 @@ async function processarWebhook(req) {
     let text = (msg.text || msg.caption || '').trim();
     // O `if (!text) return` desceu pra depois do gate: comprovante chega SEM
     // legenda, e parar aqui era ignorar a foto inteira.
-    const cmd = text ? text.split(/\s+/)[0].toLowerCase().split('@')[0] : '';
+    let cmd = text ? text.split(/\s+/)[0].toLowerCase().split('@')[0] : '';
 
     const chatKey = String(chatId);
     const fromId = msg.from && msg.from.id;
@@ -6503,7 +6715,7 @@ async function processarWebhook(req) {
       perguntasEstoque.delete(`${chatKey}:${fromId}`);
       if (ctxErro) ctxErro.estoque = text;
       await handleMovimentos(chatId, pendEst.lines, pendEst.messageId, pendEst.forcarAtacado, pendEst.msgComprovante, pendEst.from,
-        { estoque: text, compPronto: pendEst.compPronto, tentativas: pendEst.tentativas });
+        { estoque: text, compPronto: pendEst.compPronto, tentativas: pendEst.tentativas, meia: pendEst.meia });
       return;
     }
 
@@ -6544,11 +6756,28 @@ async function processarWebhook(req) {
 
     if (!text) return;
 
+    // "/meia" JUNTO COM A VENDA (10/12/2026): a linha "/meia" pode vir em
+    // qualquer lugar da mensagem (ou da legenda do comprovante). Ela sai do
+    // texto aqui, a venda segue o caminho normal e já entra dividida. Antes o
+    // "/meia" na primeira linha virava comando, as linhas da venda eram
+    // ignoradas e o bot respondia "não achei venda". É a ÚNICA exceção da
+    // proteção contra texto colado: qualquer outro comando no meio barra.
+    let meiaJunto = false;
+    const legendaMeia = cmd === '/meia';
+    if (body.message && (isVendas || isPrivadoLucas)) {
+      const sm = separarControleMeia(text);
+      if (sm.controle && sm.temItem) {
+        meiaJunto = true;
+        text = sm.texto;
+        cmd = text.split(/\s+/)[0].toLowerCase().split('@')[0];
+      }
+    }
+
     // A foto viaja junto pro fluxo de movimento; comando (/) não leva.
     // Exceção: legenda começando com "/atacado" — é o jeito de lançar atacado
     // que o /ajuda ensina, e o comprovante sumia calado justamente aí.
     const legendaAtacado = RE_CONTROLE_ATACADO.test(text);
-    const msgComprovante = temComprovante && (!cmd.startsWith('/') || legendaAtacado) ? msg : null;
+    const msgComprovante = temComprovante && (!cmd.startsWith('/') || legendaAtacado || legendaMeia) ? msg : null;
 
     // Onde /fornecedor, /apelido e /pedido valem.
     const pedidosAqui = podePedidos(chatKey, isPrivadoLucas, pedidosId);
@@ -6632,7 +6861,13 @@ async function processarWebhook(req) {
         chat_id: chatId, message_id: msg.message_id,
         user_id: fromId, nome: nomeAutor(msg.from),
       };
-      if (doRod.length) await handleRegistrosRod(chatId, doRod, metaReg);
+      // Com /meia junto, as linhas do +DINHEIRO não saem numa mensagem à
+      // parte: vão dentro da confirmação única da venda.
+      let linhasReg = [];
+      if (doRod.length) {
+        if (meiaJunto) linhasReg = (await handleRegistrosRod(chatId, doRod, metaReg, { devolver: true })) || [];
+        else await handleRegistrosRod(chatId, doRod, metaReg);
+      }
       if (descontos.length) await handleDescontos(chatId, descontos, metaReg);
 
       const baixas = linhas.filter(l => l.startsWith('-'));
@@ -6646,6 +6881,22 @@ async function processarWebhook(req) {
       }
 
       const permitidas = isVendas ? baixas : isReposicao ? entradas : [...baixas, ...entradas];
+      if (meiaJunto) {
+        // Sem linha de venda na mensagem ("/meia" + "+100 DINHEIRO"): o /meia
+        // vale como sozinho, para a última venda do grupo.
+        const temVenda = baixas.length > 0 && (isVendas || isPrivadoLucas);
+        let respondeu = false;
+        if (temVenda) {
+          respondeu = await handleMovimentos(chatId, isVendas ? baixas : permitidas, msg.message_id, controleAtacado, msgComprovante, msg.from,
+            { estoque: estoqueCabecalho, meia: true, linhasDepois: linhasReg });
+        }
+        if (!respondeu && linhasReg.length) await sendTelegram(chatId, linhasReg.join('\n'));
+        if (!temVenda) {
+          await handleMeia(chatId, '/meia', msg.from, null);
+          if (msgComprovante) await handleComprovante(chatId, msg);
+        }
+        return;
+      }
       if (permitidas.length) {
         await handleMovimentos(chatId, permitidas, msg.message_id, controleAtacado, msgComprovante, msg.from, { estoque: estoqueCabecalho });
       } else if (msgComprovante) {
@@ -6724,7 +6975,11 @@ async function processarWebhook(req) {
         await sendTelegram(chatId, '🤝 O /meia é no grupo de VENDAS, logo depois da baixa.');
         return;
       }
-      await handleMeia(chatId, text, msg.from);
+      if (!body.message) return;
+      await handleMeia(chatId, text, msg.from, msg.reply_to_message || null);
+      // Foto com a legenda "/meia" sozinha: a divisão é da venda anterior, mas
+      // o comprovante é dinheiro que entrou — não pode sumir.
+      if (msgComprovante) await handleComprovante(chatId, msgComprovante);
       return;
     }
     // "/relatorio mes" é faturamento, não estoque — e por isso respeita o
@@ -6919,6 +7174,7 @@ module.exports = {
   separarEstoqueDoLevar,
   comandoDesligado,
   pareceTextoDeExemplos,
+  separarControleMeia,
   ehLinhaDeEstoque,
   textoAtivado,
   semToken,

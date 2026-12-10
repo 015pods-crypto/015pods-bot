@@ -13,7 +13,7 @@ const GRUPOS = [
         { nome: 'Baixa', desc: 'dá baixa da venda, uma linha por item', ex: '-1 Ignite 5500 Grape Ice', chaves: ['baixa'] },
         { nome: '/atacado', desc: 'venda de atacado (itens embaixo) ou marca a última venda', ex: '/atacado', chaves: ['/atacado'] },
         { nome: '/desatacado', desc: 'a última venda volta de atacado para varejo (não cancela a venda)', ex: '/desatacado', chaves: ['/desatacado'] },
-        { nome: '/meia', desc: 'meia comissão: os dois trabalharam na última venda', ex: '/meia', chaves: ['/meia'] },
+        { nome: '/meia', desc: 'meia comissão: junto com a venda, logo depois dela ou respondendo a ela', ex: '/meia', chaves: ['/meia'] },
         { nome: '/ativar', desc: 'ao assumir o turno: os sites passam a mostrar o seu estoque', ex: '/ativar', chaves: ['/ativar'] },
         { nome: '/ativar Nome', desc: 'ativa o estoque do colega (ex.: ao fechar a loja, deixa o de quem abre)', ex: '/ativar Rodrigo', chaves: ['/ativar'] },
         { nome: '/poddomes', desc: 'seu pod grátis do mês (sem comissão)', ex: '/poddomes Ignite V55 Grape Ice', chaves: ['/poddomes'] },
@@ -31,7 +31,7 @@ const GRUPOS = [
         { nome: '/consignado', desc: 'tira do estoque sem virar venda', ex: '/consignado 2 Ignite V50 Grape', chaves: ['/consignado'] },
       ]],
       ['🛠️ Correção', [
-        { nome: '/correção', desc: 'lista suas vendas de hoje; com número, desfaz', ex: '/correção 2', chaves: ['/correção'] },
+        { nome: '/correção', desc: 'lista suas vendas dos últimos 7 dias; com número, desfaz', ex: '/correção 2', chaves: ['/correção'] },
       ]],
       ['📊 Relatórios', [
         { nome: '/comissao', desc: 'sua comissão do mês', ex: '/comissao', chaves: ['/comissao'] },

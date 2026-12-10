@@ -4112,46 +4112,128 @@ teste('/troca fora dos grupos de vendas e reposição é recusado', async (ctx) 
 // --- /correção --------------------------------------------------------------
 
 const VENDAS_CORRECAO = [
-  { sale_id: 'v-2', hora: '14:32', itens: '2x Ignite V55 Grape Ice', vendedor: 'Gabriel', atacado: false },
-  { sale_id: 'v-1', hora: '11:05', itens: '1x Elfbar 30000 Cherry', vendedor: 'Gabriel', atacado: false },
+  { sale_id: 'v-2', dia: '2026-12-10', hora: '14:32', itens: '2x Ignite V55 Grape Ice', valor: 270, vendedor: 'Gabriel', atacado: false },
+  { sale_id: 'v-1', dia: '2026-12-10', hora: '11:05', itens: '1x Elfbar 30000 Cherry', valor: 135, vendedor: 'Gabriel', atacado: false },
+  { sale_id: 'v-0', dia: '2026-12-06', hora: '19:40', itens: '1x Ignite V80 Menthol', valor: 100, vendedor: 'Gabriel', atacado: true, meia: true },
 ];
+const listaCorrecao = (vendas = VENDAS_CORRECAO, socio = false) =>
+  ({ status: 200, body: { ok: true, socio, dias: 7, hoje: '2026-12-10', vendas } });
 
-teste('/correção sozinho lista as vendas numeradas e não muda nada', async (ctx) => {
-  respostas.bot_correcao_lista = { status: 200, body: { ok: true, socio: false, vendas: VENDAS_CORRECAO } };
+teste('/correção sozinho lista 7 dias separados por dia, com hora, produto e valor, e não muda nada', async (ctx) => {
+  respostas.bot_correcao_lista_dias = listaCorrecao();
   const [resp] = await mandar(ctx.webhook, update('/correção'));
   mostrar('CORREÇÃO LISTA', resp.text);
-  assert.ok(resp.text.includes('*1.* 14:32 — 2x Ignite V55 Grape Ice'), resp.text);
-  assert.ok(resp.text.includes('*2.* 11:05 — 1x Elfbar 30000 Cherry'), resp.text);
-  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_correcao_desfazer').length, 0);
+  assert.strictEqual(chamadas.find(c => c.fn === 'bot_correcao_lista_dias').body.p_dias, 7);
+  assert.ok(resp.text.includes('dos últimos 7 dias'), resp.text);
+  assert.ok(resp.text.includes('*1.* 14:32 — 2x Ignite V55 Grape Ice — R$ 270,00'), resp.text);
+  assert.ok(resp.text.includes('*2.* 11:05 — 1x Elfbar 30000 Cherry — R$ 135,00'), resp.text);
+  assert.ok(resp.text.includes('*3.* 19:40 — 1x Ignite V80 Menthol — R$ 100,00 _(atacado)_ 🤝'), resp.text);
+  const iHoje = resp.text.indexOf('Hoje, 10/12 (quinta)'), iAntes = resp.text.indexOf('06/12 (domingo)');
+  assert.ok(iHoje > 0 && iAntes > iHoje, 'dias separados, do mais recente para o mais antigo');
+  assert.ok(resp.text.indexOf('*2.*') < iAntes && iAntes < resp.text.indexOf('*3.*'), 'cada venda embaixo do seu dia');
+  assert.strictEqual(chamadas.filter(c => /bot_correcao_desfazer/.test(c.fn)).length, 0);
+  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_correcao_lista').length, 0, 'não usa mais a busca só do dia');
   assert.strictEqual(chamadas.filter(c => c.fn === 'bot_movimentar_estoque').length, 0);
 });
 
 teste('/correção N desfaz pelo id da lista (sem acento também vale)', async (ctx) => {
-  respostas.bot_correcao_lista = { status: 200, body: { ok: true, socio: false, vendas: VENDAS_CORRECAO } };
-  respostas.bot_correcao_desfazer = { status: 200, body: { ok: true, hora: '11:05', itens: '1x Elfbar 30000 Cherry', unidades: 1, modelos: [{ modelo: 'Elfbar 30000', qtd: 1 }] } };
+  respostas.bot_correcao_lista_dias = listaCorrecao();
+  respostas.bot_correcao_desfazer_dias = { status: 200, body: { ok: true, dia: '10/12', hora: '11:05', do_dia: true, itens: '1x Elfbar 30000 Cherry', unidades: 1, modelos: [{ modelo: 'Elfbar 30000', qtd: 1 }] } };
   await mandar(ctx.webhook, update('/correção'));
   const [resp] = await mandar(ctx.webhook, update('/correcao 2'));
   mostrar('CORREÇÃO DESFEITA', resp.text);
-  const rpc = chamadas.filter(c => c.fn === 'bot_correcao_desfazer');
+  const rpc = chamadas.filter(c => c.fn === 'bot_correcao_desfazer_dias');
   assert.strictEqual(rpc.length, 1);
   assert.strictEqual(rpc[0].body.p_sale_id, 'v-1');
-  assert.ok(resp.text.startsWith('↩️ *Venda das 11:05 desfeita*'), resp.text);
+  assert.strictEqual(rpc[0].body.p_dias, 7);
+  assert.ok(resp.text.startsWith('↩️ *Venda de 10/12 às 11:05 desfeita*'), resp.text);
   assert.ok(resp.text.includes('1 item voltou pro estoque'), resp.text);
+  const [denovo] = await mandar(ctx.webhook, update('/correção 2'));
+  assert.ok(denovo.text.includes('já foi desfeita'), denovo.text);
+  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_correcao_desfazer_dias').length, 1, 'não desfaz duas vezes');
+});
+
+teste('/correção N de uma venda de dias atrás funciona igual à de hoje', async (ctx) => {
+  respostas.bot_correcao_lista_dias = listaCorrecao();
+  respostas.bot_correcao_desfazer_dias = { status: 200, body: { ok: true, dia: '06/12', hora: '19:40', do_dia: false, itens: '1x Ignite V80 Menthol', unidades: 1, modelos: [{ modelo: 'Ignite V80', qtd: 1 }] } };
+  await mandar(ctx.webhook, update('/correção'));
+  const [resp] = await mandar(ctx.webhook, update('/correção 3'));
+  const rpc = chamadas.filter(c => c.fn === 'bot_correcao_desfazer_dias');
+  assert.strictEqual(rpc.length, 1);
+  assert.strictEqual(rpc[0].body.p_sale_id, 'v-0');
+  assert.ok(resp.text.startsWith('↩️ *Venda de 06/12 às 19:40 desfeita*'), resp.text);
+});
+
+teste('/correção com lista grande: hoje inteiro + um botão por dia; nenhuma venda fica de fora', async (ctx) => {
+  const dias = ['2026-12-10', '2026-12-09', '2026-12-08', '2026-12-07', '2026-12-06', '2026-12-05', '2026-12-04'];
+  const vendas = [];
+  for (const dia of dias) {
+    for (let i = 0; i < 40; i++) {
+      vendas.push({ sale_id: `${dia}-${i}`, dia, hora: `${String(23 - Math.floor(i / 2)).padStart(2, '0')}:${String(59 - i).padStart(2, '0')}`,
+        itens: `1x Elfbar 30000 Strawberry Watermelon Ice ${i}`, valor: 135, vendedor: 'Gabriel' });
+    }
+  }
+  respostas.bot_correcao_lista_dias = listaCorrecao(vendas);
+  const antesTg = chamadasTelegram.length;
+  const msgs = await mandarTudo(ctx.webhook, update('/correção'));
+  const textoHoje = msgs.filter(m => !m.reply_markup).map(m => m.text).join('\n');
+  for (let n = 1; n <= 40; n++) assert.ok(textoHoje.includes(`*${n}.* `), `venda ${n} de hoje na lista`);
+  assert.ok(!textoHoje.includes('*41.*'), 'os outros dias ficam nos botões');
+  const comBotoes = msgs.find(m => m.reply_markup);
+  assert.ok(comBotoes, 'mensagem com os botões dos outros dias');
+  const botoes = comBotoes.reply_markup.inline_keyboard.flat();
+  assert.deepStrictEqual(botoes.map(b => b.callback_data), dias.slice(1).map(d => `cx:${d}`));
+  assert.ok(botoes[0].text.includes('09/12') && botoes[0].text.includes('40 vendas'), botoes[0].text);
+  for (const m of msgs) assert.ok(m.text.length <= 4096, 'cada mensagem cabe no Telegram');
+
+  // toque no botão de cada dia: todas as vendas aparecem, com o número da lista inteira
+  const vistos = new Set();
+  for (const m of textoHoje.matchAll(/\*(\d+)\.\* /g)) vistos.add(Number(m[1]));
+  for (const dia of dias.slice(1)) {
+    const antes = enviadas.length;
+    await mandarCallback(ctx.webhook, callback(`cx:${dia}`, { chat: GRUPO_VENDAS, from: DONO }));
+    const partes = enviadas.slice(antes).map(m => m.text || '').join('\n');
+    assert.ok(partes.includes(`${dia.slice(8)}/12`), partes.slice(0, 80));
+    for (const m of partes.matchAll(/\*(\d+)\.\* /g)) vistos.add(Number(m[1]));
+  }
+  assert.strictEqual(vistos.size, vendas.length, 'as 280 vendas aparecem, nenhuma cortada');
+  assert.ok(chamadasTelegram.slice(antesTg).some(c => c.metodo === 'answerCallbackQuery'));
+
+  // venda de 6 dias atrás, vista pelo botão, desfaz pelo número
+  respostas.bot_correcao_desfazer_dias = { status: 200, body: { ok: true, dia: '04/12', hora: '20:30', do_dia: false, itens: '1x Elfbar', unidades: 1, modelos: [] } };
+  await mandar(ctx.webhook, update('/correção 280'));
+  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_correcao_desfazer_dias').pop().body.p_sale_id, '2026-12-04-39');
+
+  // botão tocado por quem não pediu a lista: só um aviso, nada enviado no grupo
+  const antes = enviadas.filter(m => m.chat_id != null && m.text).length;
+  await mandarCallback(ctx.webhook, callback('cx:2026-12-09', { chat: GRUPO_VENDAS, from: FUNCIONARIO, nome: 'Outro' }));
+  const aviso = chamadasTelegram.filter(c => c.metodo === 'answerCallbackQuery').pop();
+  assert.ok(/outra pessoa/.test(aviso.body.text) && aviso.body.show_alert === true, JSON.stringify(aviso.body));
+  assert.strictEqual(enviadas.filter(m => m.chat_id != null && m.text).length, antes);
+});
+
+teste('/correção: sócio vê o vendedor em cada linha; sem venda em 7 dias avisa', async (ctx) => {
+  respostas.bot_correcao_lista_dias = listaCorrecao(VENDAS_CORRECAO, true);
+  const [resp] = await mandar(ctx.webhook, update('/correção'));
+  assert.ok(resp.text.includes('R$ 270,00 · Gabriel'), resp.text);
+  respostas.bot_correcao_lista_dias = listaCorrecao([]);
+  const [vazio] = await mandar(ctx.webhook, update('/correção'));
+  assert.ok(vazio.text.includes('nos últimos 7 dias'), vazio.text);
 });
 
 teste('/correção N sem lista aberta pede a lista; número fora da lista avisa', async (ctx) => {
   const [semLista] = await mandar(ctx.webhook, update('/correção 1'));
   assert.ok(semLista.text.includes('Mande `/correção` primeiro'), semLista.text);
-  respostas.bot_correcao_lista = { status: 200, body: { ok: true, socio: false, vendas: VENDAS_CORRECAO } };
+  respostas.bot_correcao_lista_dias = listaCorrecao();
   await mandar(ctx.webhook, update('/correção'));
   const [fora] = await mandar(ctx.webhook, update('/correção 5'));
   assert.ok(fora.text.includes('Não existe o número 5'), fora.text);
-  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_correcao_desfazer').length, 0);
+  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_correcao_desfazer_dias').length, 0);
 });
 
 teste('/correção: erro do banco (ex.: venda de outro vendedor) chega ao vendedor', async (ctx) => {
-  respostas.bot_correcao_lista = { status: 200, body: { ok: true, socio: false, vendas: VENDAS_CORRECAO } };
-  respostas.bot_correcao_desfazer = { status: 200, body: { ok: false, erro: 'Você só pode desfazer as suas vendas.' } };
+  respostas.bot_correcao_lista_dias = listaCorrecao();
+  respostas.bot_correcao_desfazer_dias = { status: 200, body: { ok: false, erro: 'Você só pode desfazer as suas vendas.' } };
   await mandar(ctx.webhook, update('/correção'));
   const [resp] = await mandar(ctx.webhook, update('/correção 1'));
   assert.ok(resp.text.includes('Você só pode desfazer as suas vendas.'), resp.text);
@@ -4160,7 +4242,7 @@ teste('/correção: erro do banco (ex.: venda de outro vendedor) chega ao vended
 teste('/correção fora do grupo de vendas é recusado', async (ctx) => {
   const [resp] = await mandar(ctx.webhook, updateFat('/correção'));
   assert.ok(resp.text.includes('O /correção é no grupo de VENDAS'), resp.text);
-  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_correcao_lista').length, 0);
+  assert.strictEqual(chamadas.filter(c => /^bot_correcao_lista/.test(c.fn)).length, 0);
 });
 
 // --- revisão do grupo de vendas (nov/2026) ----------------------------------
@@ -4843,6 +4925,231 @@ teste('/atacado solto: o vendedor marca no próprio grupo e é recusado no grupo
   const [nao] = await mandar(ctx.webhook, update('/atacado', { chat: GRUPO_RODRIGO, from: FUNCIONARIO }));
   assert.ok(/só nas vendas do próprio grupo/.test(nao.text), nao.text);
   assert.strictEqual(chamadas.filter(c => c.fn === 'bot_marcar_atacado').length, antes, 'nada marcado no grupo do outro');
+});
+
+// --- /meia junto com a venda (10/12/2026) ------------------------------------
+
+const MEIA_OK = { ok: true, desfeito: false, ja_marcada: false, itens: '1x Ignite 5500 Watermelon Ice', unidades: 1, dono: 'Rodrigo', outro: 'Gabriel', quando: '10/12 16:48', sale_ids: ['w1'] };
+const baixaWatermelon = (extra = {}) => ({ status: 200, body: {
+  resultados: [{ status: 'ok', direction: 'baixa', qty: 1, model: 'Ignite 5500', flavor: 'Watermelon Ice', stock_after: 3, sale_id: 'w1', flavor_id: 'f9' }],
+  resumo: { ok: 1, erros: 0, total: 1 }, vendedor: 'Rodrigo', estoque: 'Rodrigo', ...extra } });
+const dinheiroOk = { status: 200, body: { ok: true, tipo: 'dinheiro', valor: 100, total_ciclo: 250 } };
+const GRAVAM = /moviment|despesa|meia|atacado|comprovante|consign/;
+
+teste('/meia junto com a venda (a mensagem de 10/12): registra a venda, o dinheiro e divide — uma confirmação só', async (ctx) => {
+  estadoDividido(true);
+  respostas.bot_movimentar_estoque = baixaWatermelon();
+  respostas.bot_despesa_rod_registrar = dinheiroOk;
+  respostas.bot_meia_venda = { status: 200, body: MEIA_OK };
+  const antes = chamadas.length;
+  const msgs = await mandarTudo(ctx.webhook, update('/meia\n-1 Ignite 5500 watermelon ice\n\n+100 dinheiro', { chat: GRUPO_RODRIGO, from: FUNCIONARIO, nome: 'Rodrigo' }));
+  mostrar('MEIA JUNTO', msgs.map(m => m.text).join('\n---\n'));
+  assert.strictEqual(msgs.length, 1, 'uma confirmação só');
+  const t = msgs[0].text;
+  assert.ok(/Baixa registrada/.test(t) && /Ignite 5500 – Watermelon Ice/.test(t), t);
+  assert.ok(/Comissão dividida:\* metade para Rodrigo, metade para Gabriel/.test(t), t);
+  assert.ok(/Anotado: R\$ 100 em DINHEIRO/.test(t), t);
+  assert.ok(!/Não achei venda/.test(t), t);
+  const feitas = chamadas.slice(antes);
+  const mov = feitas.filter(c => c.fn === 'bot_movimentar_estoque');
+  assert.strictEqual(mov.length, 1, 'o estoque baixa uma vez só');
+  assert.deepStrictEqual(mov[0].body.p_items, [{ produto: 'Ignite 5500 watermelon ice', qty: -1 }]);
+  assert.strictEqual(String(mov[0].body.p_meta.chat_id), String(GRUPO_RODRIGO), 'sai do estoque do dono do grupo');
+  assert.strictEqual(feitas.filter(c => c.fn === 'bot_despesa_rod_registrar').length, 1, 'o dinheiro entra uma vez só');
+  const meia = feitas.filter(c => c.fn === 'bot_meia_venda');
+  assert.strictEqual(meia.length, 1);
+  assert.deepStrictEqual(meia[0].body.p_sale_ids, ['w1'], 'divide a venda que acabou de entrar, pelo id');
+  assert.strictEqual(String(meia[0].body.p_meta.chat_id), String(GRUPO_RODRIGO));
+  assert.strictEqual(feitas.filter(c => c.fn === 'bot_meia').length, 0, 'não vai atrás da "última venda"');
+});
+
+teste('/meia junto com a venda: em qualquer linha, com ou sem linha em branco', async (ctx) => {
+  estadoDividido(true);
+  respostas.bot_movimentar_estoque = baixaWatermelon();
+  respostas.bot_despesa_rod_registrar = dinheiroOk;
+  respostas.bot_meia_venda = { status: 200, body: MEIA_OK };
+  const jeitos = [
+    '-1 Ignite 5500 watermelon ice\n/meia',
+    '-1 Ignite 5500 watermelon ice\n\n/meia\n\n+100 dinheiro',
+    '-1 Ignite 5500 watermelon ice\n+100 dinheiro\n/meia',
+    '/meia -1 Ignite 5500 watermelon ice',
+    '/meia@PodsEstoqueBot\n-1 Ignite 5500 watermelon ice',
+    'Venda do balcão\n/MEIA\n-1 Ignite 5500 watermelon ice',
+  ];
+  for (const texto of jeitos) {
+    const antes = chamadas.length;
+    const msgs = await mandarTudo(ctx.webhook, update(texto, { chat: GRUPO_RODRIGO, from: FUNCIONARIO }));
+    const feitas = chamadas.slice(antes);
+    assert.strictEqual(msgs.length, 1, `uma confirmação só: ${JSON.stringify(texto)}`);
+    assert.ok(/Baixa registrada/.test(msgs[0].text) && /Comissão dividida/.test(msgs[0].text), `${texto}\n${msgs[0].text}`);
+    assert.strictEqual(feitas.filter(c => c.fn === 'bot_movimentar_estoque').length, 1, texto);
+    assert.deepStrictEqual(feitas.find(c => c.fn === 'bot_movimentar_estoque').body.p_items, [{ produto: 'Ignite 5500 watermelon ice', qty: -1 }], texto);
+    assert.strictEqual(feitas.filter(c => c.fn === 'bot_meia_venda').length, 1, texto);
+    assert.strictEqual(feitas.filter(c => c.fn === 'bot_despesa_rod_registrar').length, /dinheiro/.test(texto) ? 1 : 0, texto);
+  }
+});
+
+teste('/meia na legenda da foto do comprovante, com as linhas da venda: comprovante, venda e divisão', async (ctx) => {
+  estadoDividido(true);
+  respostas.bot_movimentar_estoque = baixaWatermelon();
+  respostas.bot_meia_venda = { status: 200, body: MEIA_OK };
+  respostas.bot_comprovante_registrar = { status: 200, body: { ok: true, id: 'c1', duplicado: false, valor: 150 } };
+  const antes = chamadas.length;
+  const msgs = await mandarTudo(ctx.webhook, updateArquivo({ chat: GRUPO_RODRIGO, from: FUNCIONARIO, caption: '/meia\n-1 Ignite 5500 watermelon ice' }));
+  const feitas = chamadas.slice(antes);
+  const doGrupo = msgs.filter(m => String(m.chat_id) === String(GRUPO_RODRIGO));
+  assert.strictEqual(doGrupo.length, 1, 'uma confirmação só no grupo');
+  assert.ok(/Baixa registrada/.test(doGrupo[0].text) && /Comissão dividida/.test(doGrupo[0].text), doGrupo[0].text);
+  assert.strictEqual(feitas.filter(c => c.fn === 'bot_comprovante_registrar').length, 1, 'o comprovante entra');
+  assert.strictEqual(feitas.filter(c => c.fn === 'bot_movimentar_estoque').length, 1);
+  assert.deepStrictEqual(feitas.find(c => c.fn === 'bot_meia_venda').body.p_sale_ids, ['w1']);
+});
+
+teste('/meia junto com atacado, nas duas ordens: marca atacado e divide a mesma venda', async (ctx) => {
+  estadoDividido(true);
+  respostas.bot_movimentar_estoque = baixaWatermelon();
+  respostas.bot_marcar_atacado = { status: 200, body: { ok: true, ja_marcada: false } };
+  respostas.bot_meia_venda = { status: 200, body: MEIA_OK };
+  for (const texto of ['/meia\n/atacado\n-1 Ignite 5500 watermelon ice', '/atacado\n/meia\n-1 Ignite 5500 watermelon ice', '/meia\n-1 Ignite 5500 watermelon ice atacado']) {
+    const antes = chamadas.length;
+    const msgs = await mandarTudo(ctx.webhook, update(texto, { chat: GRUPO_RODRIGO, from: FUNCIONARIO }));
+    const feitas = chamadas.slice(antes);
+    assert.strictEqual(msgs.length, 1, texto);
+    assert.ok(/ATACADO/.test(msgs[0].text) && /Comissão dividida/.test(msgs[0].text), `${texto}\n${msgs[0].text}`);
+    assert.strictEqual(feitas.filter(c => c.fn === 'bot_movimentar_estoque').length, 1, texto);
+    assert.strictEqual(feitas.find(c => c.fn === 'bot_marcar_atacado').body.p_sale_id, 'w1', texto);
+    assert.deepStrictEqual(feitas.find(c => c.fn === 'bot_meia_venda').body.p_sale_ids, ['w1'], texto);
+  }
+});
+
+teste('/meia sozinho continua dividindo a última venda do grupo; sem venda, explica como usar', async (ctx) => {
+  estadoDividido(true);
+  respostas.bot_meia = { status: 200, body: { ...MEIA_OK } };
+  const antes = chamadas.length;
+  const [ok] = await mandar(ctx.webhook, update('/meia', { chat: GRUPO_RODRIGO, from: FUNCIONARIO }));
+  assert.ok(/Meia comissão/.test(ok.text) && /Metade para Rodrigo, metade para Gabriel/.test(ok.text), ok.text);
+  const feitas = chamadas.slice(antes);
+  assert.strictEqual(feitas.filter(c => c.fn === 'bot_meia').length, 1);
+  assert.strictEqual(feitas.filter(c => c.fn === 'bot_meia_venda' || c.fn === 'bot_movimentar_estoque').length, 0);
+  respostas.bot_meia = { status: 200, body: { ok: false, erro: 'Não achei venda nas últimas 12 horas aqui.' } };
+  const [nao] = await mandar(ctx.webhook, update('/meia', { chat: GRUPO_RODRIGO, from: FUNCIONARIO }));
+  assert.strictEqual(nao.text, '⚠️ Não achei venda para dividir. Mande o /meia junto com a venda ou logo depois dela.');
+});
+
+teste('/meia respondendo a uma mensagem de venda divide AQUELA venda', async (ctx) => {
+  estadoDividido(true);
+  respostas.bot_movimentar_estoque = baixaWatermelon();
+  respostas.bot_meia_venda = { status: 200, body: MEIA_OK };
+  // a venda entra normalmente; o bot guarda de qual mensagem ela é
+  const venda = update('-1 Ignite 5500 watermelon ice', { chat: GRUPO_RODRIGO, from: FUNCIONARIO });
+  await mandar(ctx.webhook, venda);
+  // outra venda depois dela (a "última" já é outra)
+  respostas.bot_movimentar_estoque = baixaWatermelon({ resultados: [{ status: 'ok', direction: 'baixa', qty: 2, model: 'Elfbar 30000', flavor: 'Cherry', stock_after: 1, sale_id: 'z9', flavor_id: 'f2' }] });
+  await mandar(ctx.webhook, update('-2 Elfbar 30000 Cherry', { chat: GRUPO_RODRIGO, from: FUNCIONARIO }));
+  const resp1 = update('/meia', { chat: GRUPO_RODRIGO, from: DONO });
+  resp1.message.reply_to_message = { ...venda.message, date: 1796932080 };
+  const antes = chamadas.length;
+  const [r1] = await mandar(ctx.webhook, resp1);
+  assert.ok(/Meia comissão/.test(r1.text), r1.text);
+  let feitas = chamadas.slice(antes);
+  assert.deepStrictEqual(feitas.find(c => c.fn === 'bot_meia_venda').body.p_sale_ids, ['w1'], 'a venda respondida, não a última');
+  assert.strictEqual(feitas.filter(c => c.fn === 'bot_meia' || c.fn === 'bot_movimentar_estoque').length, 0);
+
+  // depois de um reinício o bot não lembra mais: o banco acha pela hora e pelas unidades
+  ctx.mod._resetEstadoTeste(); estadoDividido(true);
+  const resp2 = update('/meia', { chat: GRUPO_RODRIGO, from: DONO });
+  resp2.message.reply_to_message = { message_id: 777, date: 1796932080, from: { id: FUNCIONARIO }, text: 'cliente joão\n-1 Ignite 5500 watermelon ice\n-2 Elfbar cherry\n+100 dinheiro' };
+  const antes2 = chamadas.length;
+  await mandar(ctx.webhook, resp2);
+  const b2 = chamadas.slice(antes2).find(c => c.fn === 'bot_meia_venda').body;
+  assert.strictEqual(b2.p_sale_ids, undefined);
+  assert.strictEqual(b2.p_msg_ts, new Date(1796932080 * 1000).toISOString());
+  assert.strictEqual(b2.p_do_bot, false);
+  assert.strictEqual(b2.p_unidades, 3, 'o +100 dinheiro não conta como unidade');
+
+  // respondendo à confirmação do bot
+  const resp3 = update('/meia', { chat: GRUPO_RODRIGO, from: DONO });
+  resp3.message.reply_to_message = { message_id: 778, date: 1796932085, from: { id: 1, is_bot: true }, text: '✅ Baixas registradas:\n📦 Ignite 5500 – Watermelon Ice: -1 (restante: 3)\n📦 Elfbar 30000 – Cherry: -2 (restante: 1)' };
+  const antes3 = chamadas.length;
+  await mandar(ctx.webhook, resp3);
+  const b3 = chamadas.slice(antes3).find(c => c.fn === 'bot_meia_venda').body;
+  assert.strictEqual(b3.p_do_bot, true);
+  assert.strictEqual(b3.p_unidades, 3);
+
+  // respondendo a uma conversa: explica, não divide nada
+  const resp4 = update('/meia', { chat: GRUPO_RODRIGO, from: DONO });
+  resp4.message.reply_to_message = { message_id: 779, date: 1796932090, from: { id: FUNCIONARIO }, text: 'bom dia pessoal' };
+  const antes4 = chamadas.length;
+  const [r4] = await mandar(ctx.webhook, resp4);
+  assert.ok(/não é uma venda/.test(r4.text), r4.text);
+  assert.strictEqual(chamadas.slice(antes4).filter(c => /bot_meia/.test(c.fn)).length, 0);
+});
+
+teste('/meia junto com a venda: se a venda não entra, nada é dividido; se a divisão falha, a venda fica e o bot avisa', async (ctx) => {
+  estadoDividido(true);
+  respostas.bot_movimentar_estoque = { status: 200, body: { resultados: [{ status: 'nao_encontrado', input: 'Ignite 5500 sabor que nao existe' }], resumo: { ok: 0, erros: 1, total: 1 }, vendedor: 'Rodrigo' } };
+  respostas.bot_meia_venda = { status: 200, body: MEIA_OK };
+  let antes = chamadas.length;
+  let msgs = await mandarTudo(ctx.webhook, update('/meia\n-1 Ignite 5500 sabor que nao existe', { chat: GRUPO_RODRIGO, from: FUNCIONARIO }));
+  assert.strictEqual(msgs.length, 1);
+  assert.ok(/Produto não encontrado/.test(msgs[0].text) && /Comissão não dividida/.test(msgs[0].text), msgs[0].text);
+  assert.strictEqual(chamadas.slice(antes).filter(c => /bot_meia/.test(c.fn)).length, 0, 'não divide a venda ANTERIOR');
+
+  respostas.bot_movimentar_estoque = baixaWatermelon();
+  respostas.bot_meia_venda = { status: 500, body: { message: 'caiu' } };
+  antes = chamadas.length;
+  msgs = await mandarTudo(ctx.webhook, update('/meia\n-1 Ignite 5500 watermelon ice', { chat: GRUPO_RODRIGO, from: FUNCIONARIO }));
+  assert.strictEqual(msgs.length, 1);
+  assert.ok(/Baixa registrada/.test(msgs[0].text) && /não consegui dividir a comissão/.test(msgs[0].text), msgs[0].text);
+  assert.strictEqual(chamadas.slice(antes).filter(c => c.fn === 'bot_movimentar_estoque').length, 1);
+});
+
+teste('/meia sem linha de venda ("/meia" + "+100 DINHEIRO"): anota o dinheiro e divide a última venda', async (ctx) => {
+  estadoDividido(true);
+  respostas.bot_despesa_rod_registrar = dinheiroOk;
+  respostas.bot_meia = { status: 200, body: { ...MEIA_OK } };
+  const antes = chamadas.length;
+  const msgs = await mandarTudo(ctx.webhook, update('/meia\n+100 dinheiro', { chat: GRUPO_RODRIGO, from: FUNCIONARIO }));
+  const feitas = chamadas.slice(antes);
+  assert.strictEqual(feitas.filter(c => c.fn === 'bot_despesa_rod_registrar').length, 1);
+  assert.strictEqual(feitas.filter(c => c.fn === 'bot_meia').length, 1);
+  assert.strictEqual(feitas.filter(c => c.fn === 'bot_movimentar_estoque' || c.fn === 'bot_meia_venda').length, 0);
+  assert.ok(msgs.some(m => /Anotado: R\$ 100 em DINHEIRO/.test(m.text)) && msgs.some(m => /Meia comissão/.test(m.text)));
+});
+
+teste('proteção continua: /meia não libera texto colado (entrada junto de venda, ou outro comando no meio)', async (ctx) => {
+  estadoDividido(true);
+  respostas.bot_movimentar_estoque = baixaWatermelon();
+  respostas.bot_meia_venda = { status: 200, body: MEIA_OK };
+  respostas.bot_meia = { status: 200, body: { ...MEIA_OK } };
+  const barradas = [
+    '/meia\n-1 Ignite 5500 watermelon ice\n+5 Ignite 5500 watermelon ice',
+    '/meia\n-1 Ignite 5500 watermelon ice\n/poddomes Ignite V55 Grape Ice',
+    '-1 Ignite 5500 watermelon ice\n/meia\n/consignado 2 Ignite V50 Grape',
+    '/meia\n-1 Ignite 5500 watermelon ice\n/desatacado',
+    MANUAL_COLADO + '\n/meia',
+    '/meia\n' + MANUAL_COLADO,
+  ];
+  for (const texto of barradas) {
+    const antes = chamadas.length;
+    const [r] = await mandar(ctx.webhook, update(texto, { chat: GRUPO_RODRIGO, from: FUNCIONARIO }));
+    assert.ok(r.text.includes('parece um texto com vários exemplos') && r.text.includes('Não gravei nada'), `${texto.slice(0, 60)}\n${r.text}`);
+    await new Promise(res => setTimeout(res, 120));
+    assert.deepStrictEqual(chamadas.slice(antes).filter(c => GRAVAM.test(c.fn)).map(c => c.fn), [], `nada gravado: ${texto.slice(0, 60)}`);
+  }
+});
+
+teste('/meia desfazer e /meia fora do grupo de vendas continuam como antes', async (ctx) => {
+  estadoDividido(true);
+  respostas.bot_meia = (b) => ({ status: 200, body: { ok: true, desfeito: !!b.p_desfazer, estava_marcada: true, itens: '1x Ignite', dono: 'Rodrigo', outro: 'Gabriel', quando: '10/12 16:48' } });
+  const [d] = await mandar(ctx.webhook, update('/meia desfazer', { chat: GRUPO_RODRIGO, from: FUNCIONARIO }));
+  assert.ok(/desfeita/.test(d.text), d.text);
+  assert.strictEqual(chamadas.filter(c => c.fn === 'bot_meia').pop().body.p_desfazer, true);
+  const antes = chamadas.length;
+  const [fora] = await mandar(ctx.webhook, update('/meia\n-1 Ignite 5500 watermelon ice', { chat: GRUPO_REPOSICAO }));
+  assert.ok(/Venda é no grupo de vendas|O \/meia é no grupo de VENDAS/.test(fora.text), fora.text);
+  await new Promise(res => setTimeout(res, 120));
+  assert.strictEqual(chamadas.slice(antes).filter(c => GRAVAM.test(c.fn)).length, 0, 'fora do grupo de vendas nada é gravado');
 });
 
 async function main() {
