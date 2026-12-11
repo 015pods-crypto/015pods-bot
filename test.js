@@ -949,7 +949,10 @@ teste('/fechamento de quem não é sócio é recusado', async (ctx) => {
 teste('/fechamento é ignorado fora dos grupos atendidos (como o /geral)', async (ctx) => {
   respostas.bot_comissao = { status: 200, body: COMISSAO_SOCIO };
   await mandar(ctx.webhook, update('/fechamento', { chat: -999999 }), { esperaResposta: false });
-  assert.strictEqual(enviadas.length, 0);
+  // nada no grupo; desde 11/12 o dono recebe o aviso de grupo que o bot não atende
+  assert.strictEqual(enviadas.filter(e => String(e.chat_id) === '-999999').length, 0);
+  assert.ok(enviadas.every(e => String(e.chat_id) === String(DONO) && /não atende/.test(e.text)), JSON.stringify(enviadas));
+  assert.ok(!enviadas.some(e => /PARCIAL|Fechamento/i.test(e.text)), 'o fechamento não vaza');
 });
 
 // --- /refazerfechamento (correção do corte 19 → 20) ------------------------
@@ -5285,6 +5288,98 @@ teste('/desatacado: se o banco das marcações não responder, vale a memória (
   assert.ok(/Baixa registrada/.test(v.text) && /ATACADO/.test(v.text), v.text);
   const [resp] = await mandar(ctx.webhook, update('/desatacado', { chat: GRUPO_RODRIGO, from: FUNCIONARIO }));
   assert.ok(/Atacado desfeito/.test(resp.text), resp.text);
+});
+
+// --- Grupo que mudou de número / grupo desconhecido (11/12/2026) -------------
+
+function updateMigracao({ chat, tipo = 'group', titulo, para, de }) {
+  const message = { message_id: updateId, chat: { id: chat, type: tipo, title: titulo }, date: 1 };
+  if (para != null) message.migrate_to_chat_id = para;
+  if (de != null) message.migrate_from_chat_id = de;
+  return { update_id: updateId++, message };
+}
+
+teste('grupo virou supergrupo: troca o número no banco e avisa o dono; o 2º aviso da mesma troca não repete', async (ctx) => {
+  ctx.mod._resetEstadoTeste(); estadoDividido(true);
+  respostas.bot_grupo_migrou = { status: 200, body: { ok: true, ja: false, estoque: 'Rodrigo', trocados: { estoques: 1, vendas: 104, comprovantes: 80 } } };
+  const NOVO = -1006032161503;
+  let antes = chamadas.length;
+  const [aviso] = await mandar(ctx.webhook, updateMigracao({ chat: GRUPO_RODRIGO, titulo: 'COMPROVANTES RODRIGO', para: NOVO }));
+  const rpc = chamadas.slice(antes).filter(c => c.fn === 'bot_grupo_migrou');
+  assert.strictEqual(rpc.length, 1);
+  assert.strictEqual(rpc[0].body.p_velho, String(GRUPO_RODRIGO));
+  assert.strictEqual(rpc[0].body.p_novo, String(NOVO));
+  assert.strictEqual(String(aviso.chat_id), String(DONO), 'aviso vai para o dono');
+  assert.ok(/mudou de número/.test(aviso.text) && /104 vendas/.test(aviso.text) && /estoque do Rodrigo/.test(aviso.text), aviso.text);
+  assert.strictEqual(chamadas.slice(antes).filter(c => c.fn === 'bot_movimentar_estoque' || c.fn === 'bot_comprovante_registrar').length, 0);
+  // o aviso do grupo novo (migrate_from) é a mesma troca: não chama de novo nem avisa
+  antes = chamadas.length;
+  await mandar(ctx.webhook, updateMigracao({ chat: NOVO, tipo: 'supergroup', titulo: 'COMPROVANTES RODRIGO', de: GRUPO_RODRIGO }), { esperaResposta: false });
+  assert.strictEqual(chamadas.slice(antes).filter(c => c.fn === 'bot_grupo_migrou').length, 0);
+  assert.strictEqual(enviadas.filter(e => /mudou de número/.test(e.text || '')).length, 1);
+});
+
+teste('grupo virou supergrupo: só o aviso do grupo novo chega — troca igual; banco já trocado não avisa de novo', async (ctx) => {
+  ctx.mod._resetEstadoTeste(); estadoDividido(true);
+  respostas.bot_grupo_migrou = { status: 200, body: { ok: true, ja: true, trocados: {} } };
+  const antes = chamadas.length;
+  await mandar(ctx.webhook, updateMigracao({ chat: -1005684654005, tipo: 'supergroup', titulo: 'COMPROVANTES GABRIEL', de: GRUPO_GABRIEL }), { esperaResposta: false });
+  const rpc = chamadas.slice(antes).filter(c => c.fn === 'bot_grupo_migrou');
+  assert.strictEqual(rpc.length, 1);
+  assert.strictEqual(rpc[0].body.p_velho, String(GRUPO_GABRIEL));
+  assert.strictEqual(rpc[0].body.p_novo, '-1005684654005');
+  assert.strictEqual(enviadas.length, 0, 'já estava trocado: sem aviso repetido');
+});
+
+teste('grupo virou supergrupo e o banco falhou: avisa o dono que NÃO atualizou, e o 2º aviso tenta de novo', async (ctx) => {
+  ctx.mod._resetEstadoTeste(); estadoDividido(true);
+  respostas.bot_grupo_migrou = { status: 500, body: { message: 'caiu' } };
+  const [aviso] = await mandar(ctx.webhook, updateMigracao({ chat: GRUPO_GABRIEL, titulo: 'COMPROVANTES GABRIEL', para: -1005684654005 }));
+  assert.strictEqual(String(aviso.chat_id), String(DONO));
+  assert.ok(/NÃO consegui atualizar/.test(aviso.text), aviso.text);
+  respostas.bot_grupo_migrou = { status: 200, body: { ok: true, ja: false, estoque: 'Gabriel', trocados: { estoques: 1 } } };
+  const [ok] = await mandar(ctx.webhook, updateMigracao({ chat: -1005684654005, tipo: 'supergroup', titulo: 'COMPROVANTES GABRIEL', de: GRUPO_GABRIEL }));
+  assert.ok(/Já atualizei/.test(ok.text), ok.text);
+});
+
+teste('grupo de reposição virou supergrupo: o bot passa a atender o número novo na hora', async (ctx) => {
+  ctx.mod._resetEstadoTeste(); estadoDividido(true);
+  respostas.bot_grupo_migrou = { status: 200, body: { ok: true, ja: false, trocados: {} } };
+  const NOVO = -1009998887776;
+  await mandar(ctx.webhook, updateMigracao({ chat: GRUPO_REPOSICAO, titulo: 'REPOSIÇÃO', para: NOVO }));
+  assert.strictEqual(ctx.mod._gruposMigradosTeste().reposicao, String(NOVO));
+  // depois de reiniciar, vem do banco
+  ctx.mod._resetEstadoTeste();
+  assert.strictEqual(ctx.mod._gruposMigradosTeste().reposicao, String(GRUPO_REPOSICAO));
+  respostas.bot_grupos_migrados = { status: 200, body: { [String(GRUPO_REPOSICAO)]: String(NOVO) } };
+  await ctx.mod._carregarGruposMigradosTeste();
+  assert.strictEqual(ctx.mod._gruposMigradosTeste().reposicao, String(NOVO));
+  ctx.mod._resetEstadoTeste();
+});
+
+teste('grupo que o bot não atende: comprovante não some em silêncio — registra e avisa o dono (uma vez a cada 30 min)', async (ctx) => {
+  ctx.mod._resetEstadoTeste(); estadoDividido(true);
+  const ESTRANHO = -1006032161503;
+  let antes = chamadas.length;
+  const [aviso] = await mandar(ctx.webhook, updateArquivo({ chat: ESTRANHO, from: FUNCIONARIO }));
+  assert.strictEqual(String(aviso.chat_id), String(DONO));
+  assert.ok(/não atende/.test(aviso.text) && /comprovante/.test(aviso.text) && /-1006032161503/.test(aviso.text), aviso.text);
+  const reg = chamadas.slice(antes).filter(c => c.fn === 'bot_erro_registrar');
+  assert.strictEqual(reg.length, 1);
+  assert.strictEqual(reg[0].body.p_chave, 'grupo_desconhecido');
+  assert.strictEqual(chamadas.slice(antes).filter(c => c.fn === 'bot_comprovante_registrar' || c.fn === 'bot_movimentar_estoque').length, 0, 'nada lançado');
+  // o 2º e o 3º logo em seguida não repetem o aviso
+  await mandar(ctx.webhook, updateArquivo({ chat: ESTRANHO, from: FUNCIONARIO }), { esperaResposta: false });
+  await mandar(ctx.webhook, update('-1 Ignite V80 Grape Ice', { chat: ESTRANHO, from: FUNCIONARIO }), { esperaResposta: false });
+  assert.strictEqual(enviadas.filter(e => /não atende/.test(e.text || '')).length, 1);
+});
+
+teste('grupo que o bot não atende: privado de estranho e grupo do disparo ficam quietos', async (ctx) => {
+  ctx.mod._resetEstadoTeste(); estadoDividido(true);
+  await mandar(ctx.webhook, update('-1 Ignite V80 Grape Ice', { chat: 4242, tipo: 'private', from: 4242 }), { esperaResposta: false });
+  respostas.bot_config = (b) => ({ status: 200, body: { valor: b && b.p_key === 'telegram_grupo_disparo' ? '-777' : null } });
+  await mandar(ctx.webhook, update('chip 3 caiu', { chat: -777, from: FUNCIONARIO }), { esperaResposta: false });
+  assert.strictEqual(enviadas.length, 0, JSON.stringify(enviadas));
 });
 
 async function main() {

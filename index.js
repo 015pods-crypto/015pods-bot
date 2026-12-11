@@ -48,8 +48,10 @@ const TELEGRAM_API_BASE = process.env.TELEGRAM_API_BASE || 'https://api.telegram
 const TELEGRAM_API = `${TELEGRAM_API_BASE}/bot${TELEGRAM_TOKEN}`;
 // Dois grupos: VENDAS (só baixas -) e REPOSIÇÃO (só entradas +). IDs vêm de env
 // vars do Render; os defaults são os grupos reais (não são segredo).
-const VENDAS_CHAT_ID = String(process.env.VENDAS_CHAT_ID || '-4938589018');
-const REPOSICAO_CHAT_ID = String(process.env.REPOSICAO_CHAT_ID || '-5332904723');
+// `let`: se um dos dois virar supergrupo, o Telegram troca o número e o bot
+// passa a usar o novo sozinho (aplicarGruposMigrados).
+let VENDAS_CHAT_ID = String(process.env.VENDAS_CHAT_ID || '-4938589018');
+let REPOSICAO_CHAT_ID = String(process.env.REPOSICAO_CHAT_ID || '-5332904723');
 // Privado do Lucas: comandos de consulta também funcionam no DM dele.
 const LUCAS_USER_ID = String(process.env.LUCAS_USER_ID || '5984124812');
 // Dono: único que pode anular/desanular comissão (/anular, /desanular).
@@ -667,6 +669,9 @@ function _resetEstadoTeste() {
   perguntasLevar.clear();
   _estadoEstoque = null; _estadoEstoqueEm = 0; perguntasEstoque.clear(); gruposRecusados.clear();
   cacheConfig.clear();
+  migracoesFeitas.clear(); gruposDesconhecidos.clear();
+  VENDAS_CHAT_ID = String(process.env.VENDAS_CHAT_ID || '-4938589018');
+  REPOSICAO_CHAT_ID = String(process.env.REPOSICAO_CHAT_ID || '-5332904723');
   fornecedorPendente.clear();
   correcaoListada.clear();
   vendasPorMensagem.clear();
@@ -6538,6 +6543,115 @@ async function registrarChat(chat) {
   }
 }
 
+// --- Grupo que mudou de número / grupo que o bot não reconhece (11/12/2026) ---
+// Quando um grupo vira supergrupo (mudar nome, permissões ou histórico pode
+// fazer isso), o Telegram dá a ele um número NOVO e manda um aviso: no grupo
+// velho (migrate_to_chat_id) e no novo (migrate_from_chat_id). Em 10/12 os
+// dois "Comprovantes" mudaram assim e o bot passou a ignorar tudo deles em
+// silêncio. Agora: troca o número em todo lugar (bot_grupo_migrou) e avisa o dono.
+const migracoesFeitas = new Set();
+function aplicarGruposMigrados(mapa) {
+  if (!mapa) return;
+  if (mapa[VENDAS_CHAT_ID]) VENDAS_CHAT_ID = String(mapa[VENDAS_CHAT_ID]);
+  if (mapa[REPOSICAO_CHAT_ID]) REPOSICAO_CHAT_ID = String(mapa[REPOSICAO_CHAT_ID]);
+}
+async function carregarGruposMigrados() {
+  try { aplicarGruposMigrados(await callRpc('bot_grupos_migrados', { p_token: BOT_SYNC_TOKEN })); }
+  catch (err) { console.error('bot_grupos_migrados:', err.message); }
+}
+
+// Aviso para o dono: no privado; se o Telegram recusar (ele nunca abriu o
+// privado com o bot), vai para o grupo de faturamento.
+async function avisarDono(texto) {
+  const r = await postTelegram('sendMessage', { chat_id: ADMIN_USER_ID, text: texto, parse_mode: 'Markdown' }).catch(() => null);
+  if (r && r.ok) return true;
+  const r2 = await postTelegram('sendMessage', { chat_id: ADMIN_USER_ID, text: texto }).catch(() => null);
+  if (r2 && r2.ok) return true;
+  const fat = await chatFaturamento().catch(() => null);
+  if (fat) { await sendTelegram(fat, texto); return true; }
+  console.error('avisarDono: não consegui avisar (privado recusado e sem grupo de faturamento)');
+  return false;
+}
+
+async function tratarGrupoMigrado(msg) {
+  let velho, novo;
+  if (msg.migrate_to_chat_id != null) { velho = String(msg.chat.id); novo = String(msg.migrate_to_chat_id); }
+  else if (msg.migrate_from_chat_id != null) { velho = String(msg.migrate_from_chat_id); novo = String(msg.chat.id); }
+  else return false;
+  const k = `${velho}>${novo}`;
+  if (migracoesFeitas.has(k)) return true;
+  migracoesFeitas.add(k);
+  const titulo = String(msg.chat.title || '');
+  aplicarGruposMigrados({ [velho]: novo });
+  let r = null;
+  try { r = await callRpc('bot_grupo_migrou', { p_token: BOT_SYNC_TOKEN, p_velho: velho, p_novo: novo, p_titulo: titulo || null }); }
+  catch (err) { console.error('bot_grupo_migrou:', err.message); }
+  _estadoEstoque = null; _estadoEstoqueEm = 0; cacheConfig.clear(); gruposRecusados.clear();
+  const nome = escapeMd(titulo || 'sem nome');
+  if (r && r.ok) {
+    if (r.ja) return true; // o outro aviso da mesma troca já fez e avisou
+    const t = r.trocados || {};
+    const partes = [];
+    if (t.estoques) partes.push(`grupo do estoque${r.estoque ? ' do ' + escapeMd(String(r.estoque)) : ''}`);
+    if (t.vendas) partes.push(`${t.vendas} vendas`);
+    if (t.comprovantes) partes.push(`${t.comprovantes} comprovantes`);
+    if (t.config) partes.push(`configuração (${escapeMd(String(t.config))})`);
+    const outros = Object.keys(t).filter(x => !['estoques', 'vendas', 'comprovantes', 'config'].includes(x));
+    if (outros.length) partes.push(outros.map(x => `${t[x]} ${x.replace(/_/g, ' ')}`).join(', '));
+    await avisarDono([
+      `🔁 O grupo *${nome}* mudou de número no Telegram (virou supergrupo).`,
+      `Antigo: \`${velho}\` → novo: \`${novo}\`.`,
+      partes.length ? `Já atualizei: ${partes.join('; ')}.` : 'Nada no sistema usava o número antigo.',
+      'O bot continua atendendo o grupo normalmente. Só o número mudou: valores, estoque e comissão ficaram iguais.',
+    ].join('\n'));
+  } else {
+    migracoesFeitas.delete(k); // o aviso do outro grupo tenta de novo
+    console.error(`grupo mudou de número e não consegui atualizar: ${velho} -> ${novo} (${titulo})`);
+    await avisarDono([
+      `⚠️ O grupo *${nome}* mudou de número no Telegram (\`${velho}\` → \`${novo}\`) e eu NÃO consegui atualizar o sistema.`,
+      'Até corrigir, o que for mandado lá pode não ser lançado. Peça a correção.',
+    ].join('\n'));
+  }
+  return true;
+}
+
+// Mensagem de grupo que o bot não atende: não some em silêncio. Registra e
+// avisa o dono, no máximo uma vez a cada 30 min por grupo quando parece
+// trabalho (foto, documento, linha de venda/entrada, comando) e uma vez por
+// dia quando é só conversa.
+const AVISO_DESCONHECIDO_TRABALHO_MS = 30 * 60 * 1000;
+const AVISO_DESCONHECIDO_CONVERSA_MS = 24 * 60 * 60 * 1000;
+const gruposDesconhecidos = new Map(); // chatId -> { avisadoEm, trabalhoEm, n }
+async function avisarGrupoDesconhecido(msg, text) {
+  if (!msg || !msg.chat || msg.chat.type === 'private') return;
+  if (msg.from && msg.from.is_bot) return;
+  const id = String(msg.chat.id);
+  const extras = await Promise.all(['telegram_grupo_disparo', 'tarefas_grupo', 'telegram_grupo_vendas_antigo'].map(k => lerConfig(k).catch(() => '')));
+  if (extras.some(v => v && String(v).trim() === id)) return;
+  const arquivo = !!arquivoComprovante(msg);
+  const movimento = !!text && String(text).split('\n').some(l => /^\s*[-+]\s*\d/.test(l));
+  const comando = !!text && String(text).startsWith('/');
+  const trabalho = arquivo || movimento || comando;
+  const g = gruposDesconhecidos.get(id) || { avisadoEm: 0, trabalhoEm: 0, n: 0 };
+  g.n++;
+  const agora = Date.now();
+  const avisa = trabalho ? agora - g.trabalhoEm >= AVISO_DESCONHECIDO_TRABALHO_MS : agora - g.avisadoEm >= AVISO_DESCONHECIDO_CONVERSA_MS;
+  gruposDesconhecidos.set(id, g);
+  if (!avisa) return;
+  const n = g.n;
+  g.n = 0; g.avisadoEm = agora; if (trabalho) g.trabalhoEm = agora;
+  const tipo = arquivo ? 'foto/arquivo (parece comprovante)' : movimento ? 'linha de venda ou entrada' : comando ? 'comando' : 'conversa';
+  const titulo = String(msg.chat.title || 'sem nome');
+  try {
+    await callRpc('bot_erro_registrar', { p_token: BOT_SYNC_TOKEN, p_chave: 'grupo_desconhecido', p_chat: id, p_erro: `Mensagem ignorada de grupo que o bot não atende: "${titulo}" (${tipo}; ${n} desde o último aviso)`.slice(0, 500) });
+  } catch (_) { /* o aviso abaixo ainda sai */ }
+  await avisarDono([
+    `❓ Chegou mensagem de um grupo que o bot *não atende*: *${escapeMd(titulo)}* (\`${id}\`).`,
+    `Tipo: ${tipo}.${n > 1 ? ` Mensagens ignoradas desde o último aviso: ${n}.` : ''}`,
+    'Nada foi lançado. Se for um grupo de comprovantes que mudou de número, peça a correção (ou mande `/setgrupoestoque Nome` dentro dele).',
+  ].join('\n'));
+}
+
 // O webhook pode ter sido criado com uma lista fechada de tipos de update; sem
 // callback_query os botões não fazem nada. Só mexe se faltar algum.
 const UPDATES_NECESSARIOS = ['message', 'edited_message', 'callback_query', 'my_chat_member'];
@@ -6601,6 +6715,12 @@ async function processarWebhook(req) {
     const msg = body.message || body.edited_message;
     if (!msg) return;
     await registrarChat(msg.chat);
+    if (body.message && (msg.migrate_to_chat_id != null || msg.migrate_from_chat_id != null)) {
+      const ctxM = contextoErro.getStore();
+      if (ctxM) { ctxM.chave = 'grupo_migrou'; ctxM.chat = String(msg.chat.id); }
+      await tratarGrupoMigrado(msg);
+      return;
+    }
 
     const updateId = body.update_id;
     if (processedIds.has(updateId)) return;
@@ -6739,7 +6859,10 @@ async function processarWebhook(req) {
     const antigoSoConsulta = estE.dividido && isVendasAntigo;
     const grupoEmEspera = !estE.dividido && !!grupoVend;
     const isVendasCmd = isVendas || antigoSoConsulta;
-    if (!isVendas && !isVendasAntigo && !grupoVend && !isReposicao && !isPrivadoLucas && !isPedidos && !isFaturamento && !isTraducao && !isEstoque2) return;
+    if (!isVendas && !isVendasAntigo && !grupoVend && !isReposicao && !isPrivadoLucas && !isPedidos && !isFaturamento && !isTraducao && !isEstoque2) {
+      if (body.message && !conhecidos.includes(chatKey)) await avisarGrupoDesconhecido(msg, text);
+      return;
+    }
     if (ctxErro) ctxErro.chave = chaveDaMensagem(text, cmd, { arquivo: !!arquivoComprovante(msg), reposicao: isReposicao, traducao: isTraducao, estoque2: isEstoque2 });
     registrarUso(ctxErro ? ctxErro.chave : null, chatKey);
 
@@ -7231,7 +7354,9 @@ if (require.main === module) {
   cron.schedule('* * * * *', () => { comChave('fila:fornecedor', () => processarFilaFornecedor()); enviarFilaMensagens(); }, { timezone: 'America/Sao_Paulo' });
   setTimeout(() => {
     garantirUpdatesWebhook().catch(err => console.error('webhook updates:', err.message));
-    registrarChatsConhecidos().catch(err => console.error('chats conhecidos:', err.message));
+    carregarGruposMigrados()
+      .then(() => registrarChatsConhecidos())
+      .catch(err => console.error('chats conhecidos:', err.message));
   }, 3000);
 }
 
@@ -7285,6 +7410,8 @@ module.exports = {
   lerConfig,
   gravarConfig,
   _resetEstadoTeste,
+  _gruposMigradosTeste: () => ({ vendas: VENDAS_CHAT_ID, reposicao: REPOSICAO_CHAT_ID }),
+  _carregarGruposMigradosTeste: carregarGruposMigrados,
   _esperarFixadaTeste,
   parseListaFornecedor,
   lerListaFornecedor,
